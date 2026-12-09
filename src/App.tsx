@@ -9,6 +9,23 @@ import { OfflineIndicator } from './components/PWAInstallButton.tsx';
 import { SchemaSetupScreen } from './components/SchemaSetupScreen.tsx';
 import { TopBar } from './components/TopBar.tsx';
 
+import { useNotifications } from './hooks/useNotifications.ts';
+import { useTheme } from './hooks/useTheme.ts';
+import { aiApi } from './lib/api.ts';
+import { formatFriendlyDue, suggestCategoryId } from './lib/helpers.ts';
+import { supabase } from './lib/supabase.ts';
+import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
+import type {
+  CategoryIconName,
+  Item,
+  ItemType,
+  RecurrenceType,
+  VoiceCaptureMode,
+  VoiceInterpretationResult,
+  VoiceLanguage,
+  WorkspaceBootstrap,
+} from './shared/types.ts';
+
 // Keep the initial dashboard bundle small; load secondary screens and the
 // voice/quick-add workflow only when the user opens them.
 const LibraryView = lazy(() =>
@@ -26,22 +43,6 @@ const SettingsView = lazy(() =>
 const QuickAddSheet = lazy(() =>
   import('./components/QuickAddSheet.tsx').then((module) => ({ default: module.QuickAddSheet })),
 );
-import { useNotifications } from './hooks/useNotifications.ts';
-import { useTheme } from './hooks/useTheme.ts';
-import { aiApi } from './lib/api.ts';
-import { formatFriendlyDue, suggestCategoryId } from './lib/helpers.ts';
-import { supabase } from './lib/supabase.ts';
-import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
-import type {
-  CategoryIconName,
-  Item,
-  ItemType,
-  RecurrenceType,
-  VoiceCaptureMode,
-  VoiceInterpretationResult,
-  VoiceLanguage,
-  WorkspaceBootstrap,
-} from './shared/types.ts';
 
 interface ToastState {
   id: number;
