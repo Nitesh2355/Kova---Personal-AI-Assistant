@@ -1,17 +1,31 @@
 import type { User } from '@supabase/supabase-js';
 import { Bell, CheckCircle2, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { BottomNav, type NavTab } from './components/BottomNav.tsx';
-import { CategoriesView } from './components/CategoriesView.tsx';
-import { FavouritesView } from './components/FavouritesView.tsx';
 import { HomeDashboard } from './components/HomeDashboard.tsx';
-import { LibraryView, type LibraryState } from './components/LibraryView.tsx';
+import type { LibraryState } from './components/LibraryView.tsx';
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
-import { QuickAddSheet } from './components/QuickAddSheet.tsx';
 import { SchemaSetupScreen } from './components/SchemaSetupScreen.tsx';
-import { SettingsView } from './components/SettingsView.tsx';
 import { TopBar } from './components/TopBar.tsx';
+
+// Keep the initial dashboard bundle small; load secondary screens and the
+// voice/quick-add workflow only when the user opens them.
+const LibraryView = lazy(() =>
+  import('./components/LibraryView.tsx').then((module) => ({ default: module.LibraryView })),
+);
+const CategoriesView = lazy(() =>
+  import('./components/CategoriesView.tsx').then((module) => ({ default: module.CategoriesView })),
+);
+const FavouritesView = lazy(() =>
+  import('./components/FavouritesView.tsx').then((module) => ({ default: module.FavouritesView })),
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView.tsx').then((module) => ({ default: module.SettingsView })),
+);
+const QuickAddSheet = lazy(() =>
+  import('./components/QuickAddSheet.tsx').then((module) => ({ default: module.QuickAddSheet })),
+);
 import { useNotifications } from './hooks/useNotifications.ts';
 import { useTheme } from './hooks/useTheme.ts';
 import { aiApi } from './lib/api.ts';
@@ -719,6 +733,7 @@ export default function App() {
       <OfflineIndicator />
 
       <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-32">
+        <Suspense fallback={<div className="min-h-[35vh] flex items-center justify-center text-xs text-ink-muted">Loading…</div>}>
         {activeTab === 'home' && (
           <HomeDashboard
             profile={workspace.profile}
@@ -804,6 +819,7 @@ export default function App() {
             onNotify={(title, subtitle) => showToast(title, subtitle)}
           />
         )}
+        </Suspense>
       </main>
 
       <BottomNav
@@ -815,7 +831,9 @@ export default function App() {
         onOpenQuickAdd={() => openQuickAdd()}
       />
 
-      <QuickAddSheet
+      {quickAddOpen && (
+        <Suspense fallback={null}>
+          <QuickAddSheet
         open={quickAddOpen}
         editingItem={editingItem}
         autoStartVoice={quickAddVoiceStart}
@@ -834,7 +852,9 @@ export default function App() {
         onAddExtraReminder={handleAddExtraReminder}
         onDeleteReminder={handleDeleteReminder}
         onDeleteItem={handleDeleteItem}
-      />
+          />
+        </Suspense>
+      )}
 
       {/* Sleek confirmation & reminder toast */}
       {toast && (
