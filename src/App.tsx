@@ -1,0 +1,899 @@
+import type { User } from '@supabase/supabase-js';
+import { Bell, CheckCircle2, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AuthScreen } from './components/AuthScreen.tsx';
+import { BottomNav, type NavTab } from './components/BottomNav.tsx';
+import { CategoriesView } from './components/CategoriesView.tsx';
+import { FavouritesView } from './components/FavouritesView.tsx';
+import { HomeDashboard } from './components/HomeDashboard.tsx';
+import { LibraryView, type LibraryState } from './components/LibraryView.tsx';
+import { OfflineIndicator } from './components/PWAInstallButton.tsx';
+import { QuickAddSheet } from './components/QuickAddSheet.tsx';
+import { SchemaSetupScreen } from './components/SchemaSetupScreen.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+import { TopBar } from './components/TopBar.tsx';
+import { useNotifications } from './hooks/useNotifications.ts';
+import { useTheme } from './hooks/useTheme.ts';
+import { aiApi } from './lib/api.ts';
+import { formatFriendlyDue, suggestCategoryId } from './lib/helpers.ts';
+import { supabase } from './lib/supabase.ts';
+import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
+import type {
+  CategoryIconName,
+  Item,
+  ItemType,
+  RecurrenceType,
+  VoiceCaptureMode,
+  VoiceInterpretationResult,
+  VoiceLanguage,
+  WorkspaceBootstrap,
+} from './shared/types.ts';
+
+interface ToastState {
+  id: number;
+  title: string;
+  subtitle?: string;
+  isReminderAlert?: boolean;
+}
+
+export default function App() {
+  useTheme();
+  const [bootLoading, setBootLoading] = useState(true);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [workspace, setWorkspace] = useState<WorkspaceBootstrap | null>(null);
+  const [needsSchemaSetup, setNeedsSchemaSetup] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<NavTab>('home');
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
+
+  // Quick Add modal / bottom sheet state
+  const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [quickAddVoiceStart, setQuickAddVoiceStart] = useState(false);
+  const [editingItem, setEditingItem] = useState<Item | null>(null);
+  const [quickAddDefaults, setQuickAddDefaults] = useState<{
+    categoryId?: string | null;
+    itemType?: ItemType;
+  }>({});
+
+  // Library search & filter state
+  const [libraryState, setLibraryState] = useState<LibraryState>({
+    search: '',
+    filter: 'all',
+    categoryId: 'all',
+    sort: 'newest',
+    voiceBanner: null,
+  });
+
+  // Confirmation toast
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alertedReminderIdsRef = useRef<Set<string>>(new Set());
+  const notifications = useNotifications();
+
+  const showToast = useCallback((title: string, subtitle?: string, isReminderAlert = false) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), title, subtitle, isReminderAlert });
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+    }, isReminderAlert ? 7000 : 4200);
+  }, []);
+
+  // Register PWA Service Worker cleanly via vite-plugin-pwa virtual module
+  useEffect(() => {
+    if ('serviceWorker' in navigator) {
+      import('virtual:pwa-register')
+        .then(({ registerSW }) => {
+          registerSW({ immediate: true });
+        })
+        .catch(() => {
+          // Safe fallback if virtual module unavailable
+        });
+    }
+  }, []);
+
+  const loadWorkspaceForUser = useCallback(async (user: User) => {
+    setLoadError(null);
+    setNeedsSchemaSetup(false);
+    try {
+      const ws = await supabaseRepo.bootstrapWorkspace(user);
+      setWorkspace(ws);
+    } catch (err: unknown) {
+      if (err instanceof SchemaNotInitializedError) {
+        setNeedsSchemaSetup(true);
+        setWorkspace(null);
+      } else {
+        setLoadError(err instanceof Error ? err.message : 'Failed to load workspace from Supabase.');
+      }
+    }
+  }, []);
+
+  // Listen to Supabase Auth session state
+  useEffect(() => {
+    let active = true;
+
+    supabase.auth
+      .getSession()
+      .then(async ({ data }) => {
+        if (!active) return;
+        const user = data.session?.user ?? null;
+        setAuthUser(user);
+        if (user) {
+          await loadWorkspaceForUser(user);
+        }
+      })
+      .finally(() => {
+        if (active) setBootLoading(false);
+      });
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user ?? null;
+      setAuthUser(user);
+      if (user) {
+        void loadWorkspaceForUser(user);
+      } else {
+        setWorkspace(null);
+        setNeedsSchemaSetup(false);
+        setLoadError(null);
+      }
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [loadWorkspaceForUser]);
+
+  const refreshWorkspace = useCallback(async () => {
+    if (!authUser) return;
+    await loadWorkspaceForUser(authUser);
+  }, [authUser, loadWorkspaceForUser]);
+
+  // Scheduled reminder watcher against Supabase reminders table (triggers notifications & advances recurring reminders)
+  useEffect(() => {
+    if (!workspace || !authUser) return;
+    const checkDue = async () => {
+      const now = Date.now();
+      let needsReload = false;
+
+      for (const item of workspace.items) {
+        if (item.status !== 'pending' || !item.reminders?.length) continue;
+        for (const rem of item.reminders) {
+          if (rem.completed || rem.deliveryStatus === 'delivered') continue;
+          const targetMs = new Date(
+            rem.deliveryStatus === 'snoozed' && rem.snoozedUntil ? rem.snoozedUntil : rem.scheduledAt,
+          ).getTime();
+          if (
+            !Number.isNaN(targetMs) &&
+            targetMs <= now &&
+            !alertedReminderIdsRef.current.has(`${rem.id}:${rem.scheduledAt}`)
+          ) {
+            alertedReminderIdsRef.current.add(`${rem.id}:${rem.scheduledAt}`);
+            const catName =
+              workspace.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
+            showToast(`Reminder: ${item.title}`, catName, true);
+            if (workspace.profile.notificationsEnabled) {
+              void notifications.showNotification(item.title, catName, rem.id);
+            }
+            try {
+              await supabaseRepo.markReminderDeliveredAndAdvance(authUser.id, rem);
+              needsReload = true;
+            } catch {
+              // ignore transient reminder update error
+            }
+          }
+        }
+      }
+
+      if (needsReload) {
+        await refreshWorkspace();
+      }
+    };
+
+    const interval = setInterval(() => {
+      void checkDue();
+    }, 30_000);
+    return () => clearInterval(interval);
+  }, [workspace, authUser, notifications, refreshWorkspace, showToast]);
+
+  // Fast keyboard shortcuts (N for Quick Add, V for Voice)
+  useEffect(() => {
+    if (!workspace) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (quickAddOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        setEditingItem(null);
+        setQuickAddVoiceStart(false);
+        setQuickAddDefaults({});
+        setQuickAddOpen(true);
+      } else if (e.key === 'v' || e.key === 'V') {
+        e.preventDefault();
+        setEditingItem(null);
+        setQuickAddVoiceStart(true);
+        setQuickAddDefaults({});
+        setQuickAddOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [workspace, quickAddOpen]);
+
+  const openQuickAdd = (opts?: {
+    voice?: boolean;
+    categoryId?: string | null;
+    itemType?: ItemType;
+  }) => {
+    setEditingItem(null);
+    setQuickAddVoiceStart(Boolean(opts?.voice));
+    setQuickAddDefaults({
+      categoryId: opts?.categoryId ?? null,
+      itemType: opts?.itemType ?? 'task',
+    });
+    setQuickAddOpen(true);
+  };
+
+  const openEditItem = (item: Item) => {
+    setEditingItem(item);
+    setQuickAddVoiceStart(false);
+    setQuickAddDefaults({});
+    setQuickAddOpen(true);
+  };
+
+  // CRUD handlers backed directly by Supabase
+  const handleSaveManual = async (payload: {
+    id?: string;
+    title: string;
+    description: string;
+    itemType: ItemType;
+    categoryId: string;
+    isFavourite: boolean;
+    dueAt: string | null;
+    hasExplicitTime: boolean;
+    recurrence: RecurrenceType;
+    recurrenceIntervalDays: number | null;
+    extraReminderTimes?: string[];
+  }) => {
+    if (!workspace || !authUser) return;
+    const catName =
+      workspace.categories.find((c) => c.id === payload.categoryId)?.name || 'Inbox';
+    const tz = workspace.profile.timezone || 'Asia/Kolkata';
+
+    if (payload.id) {
+      const existing = workspace.items.find((i) => i.id === payload.id);
+      if (!existing) return;
+      const updated = await supabaseRepo.updateItem(
+        authUser.id,
+        existing,
+        workspace.categories,
+        payload,
+      );
+      setWorkspace((prev) =>
+        prev
+          ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+          : prev,
+      );
+      showToast('Updated ✓', catName);
+    } else {
+      const { item } = await supabaseRepo.createItem(authUser.id, workspace.categories, payload);
+      setWorkspace((prev) => (prev ? { ...prev, items: [item, ...prev.items] } : prev));
+      const dueStr = formatFriendlyDue(item.dueAt, item.hasExplicitTime, tz);
+      const label =
+        item.itemType === 'idea'
+          ? 'Idea saved ✓'
+          : item.itemType === 'note'
+            ? 'Note saved ✓'
+            : item.itemType === 'reminder'
+              ? 'Reminder saved ✓'
+              : 'Task saved ✓';
+      showToast(label, dueStr ? `${catName} · ${dueStr}` : catName);
+    }
+  };
+
+  const handleToggleComplete = async (item: Item) => {
+    if (!workspace || !authUser) return;
+    const nextStatus = item.status === 'completed' ? 'pending' : 'completed';
+    const updated = await supabaseRepo.updateItem(authUser.id, item, workspace.categories, {
+      status: nextStatus,
+    });
+    setWorkspace((prev) =>
+      prev
+        ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+        : prev,
+    );
+    if (nextStatus === 'completed') {
+      const recurringAdvanced = updated.status === 'pending' && updated.dueAt !== item.dueAt;
+      showToast(
+        recurringAdvanced ? 'Completed & scheduled next ✓' : 'Completed ✓',
+        updated.title,
+      );
+    }
+  };
+
+  const handleToggleFavourite = async (item: Item) => {
+    if (!workspace || !authUser) return;
+    const updated = await supabaseRepo.updateItem(authUser.id, item, workspace.categories, {
+      isFavourite: !item.isFavourite,
+    });
+    setWorkspace((prev) =>
+      prev
+        ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+        : prev,
+    );
+  };
+
+  const handleDeleteItem = async (item: Item) => {
+    if (!authUser) return;
+    await supabaseRepo.deleteItem(authUser.id, item.id);
+    setWorkspace((prev) =>
+      prev ? { ...prev, items: prev.items.filter((i) => i.id !== item.id) } : prev,
+    );
+    showToast('Deleted', item.title);
+  };
+
+  const handleSnooze = async (reminderId: string, option: '15m' | '1h' | 'tomorrow') => {
+    if (!workspace || !authUser) return;
+    const rem = workspace.items
+      .flatMap((i) => i.reminders || [])
+      .find((r) => r.id === reminderId);
+    if (!rem) return;
+
+    let targetDate = new Date(Date.now() + 15 * 60_000);
+    if (option === '1h') {
+      targetDate = new Date(Date.now() + 60 * 60_000);
+    } else if (option === 'tomorrow') {
+      targetDate = new Date();
+      targetDate.setDate(targetDate.getDate() + 1);
+      targetDate.setHours(9, 0, 0, 0);
+    }
+
+    await supabaseRepo.snoozeReminder(authUser.id, rem, targetDate.toISOString());
+    await refreshWorkspace();
+    showToast(
+      'Reminder snoozed',
+      option === '15m' ? 'In 15 minutes' : option === '1h' ? 'In 1 hour' : 'Tomorrow · 9:00 AM',
+    );
+  };
+
+  const handleAddExtraReminder = async (itemId: string, scheduledAt: string) => {
+    if (!authUser) return;
+    await supabaseRepo.addReminder(authUser.id, itemId, scheduledAt);
+    const fresh = await supabaseRepo.bootstrapWorkspace(authUser);
+    setWorkspace(fresh);
+    const updated = fresh.items.find((i) => i.id === itemId);
+    if (updated) setEditingItem(updated);
+    showToast('Additional reminder added');
+  };
+
+  const handleDeleteReminder = async (reminderId: string) => {
+    if (!authUser) return;
+    await supabaseRepo.deleteReminder(authUser.id, reminderId);
+    const fresh = await supabaseRepo.bootstrapWorkspace(authUser);
+    setWorkspace(fresh);
+    if (editingItem) {
+      setEditingItem(fresh.items.find((i) => i.id === editingItem.id) || null);
+    }
+  };
+
+  // AI Voice & Natural Language Execution
+  const handleVoiceInterpretation = async (
+    result: VoiceInterpretationResult,
+  ): Promise<{ handled: boolean; keepOpenWithClarification?: string }> => {
+    if (!workspace || !authUser) return { handled: false };
+    const tz = workspace.profile.timezone || 'Asia/Kolkata';
+
+    // 1. SEARCH intent
+    if (result.intent === 'search') {
+      const matchedCat = result.filterCategoryName
+        ? workspace.categories.find(
+            (c) => c.name.toLowerCase() === result.filterCategoryName!.toLowerCase(),
+          )
+        : null;
+
+      let filter: LibraryState['filter'] = 'all';
+      if (result.filterStatus === 'pending') filter = 'pending';
+      else if (result.filterStatus === 'completed') filter = 'completed';
+      else if (result.filterStatus === 'overdue') filter = 'overdue';
+      else if (result.filterType === 'idea') filter = 'ideas';
+      else if (result.filterType === 'note') filter = 'notes';
+      else if (result.filterType === 'task' || result.filterType === 'reminder') filter = 'tasks';
+
+      setLibraryState({
+        search: matchedCat ? '' : result.searchQuery || '',
+        filter,
+        categoryId: matchedCat ? matchedCat.id : 'all',
+        sort: 'newest',
+        voiceBanner: `Voice search: “${result.transcript}”`,
+      });
+      setActiveTab('library');
+      showToast('Showing matching items', result.assistantReply || result.transcript);
+      return { handled: true };
+    }
+
+    // 2. COMPLETE intent
+    if (result.intent === 'complete') {
+      const target = findMatchingItem(workspace.items, result.targetItemId, result.targetItemQuery);
+      if (!target) {
+        return {
+          handled: false,
+          keepOpenWithClarification: `I couldn’t find a pending task matching “${
+            result.targetItemQuery || result.transcript
+          }”.`,
+        };
+      }
+      const updated = await supabaseRepo.updateItem(authUser.id, target, workspace.categories, {
+        status: 'completed',
+      });
+      setWorkspace((prev) =>
+        prev
+          ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+          : prev,
+      );
+      showToast('Marked completed ✓', target.title);
+      return { handled: true };
+    }
+
+    // 3. UPDATE intent
+    if (result.intent === 'update' && result.updateFields) {
+      const target = findMatchingItem(workspace.items, result.targetItemId, result.targetItemQuery);
+      if (!target) {
+        return {
+          handled: false,
+          keepOpenWithClarification: `Which item should I update for “${result.transcript}”?`,
+        };
+      }
+      const updated = await supabaseRepo.updateItem(authUser.id, target, workspace.categories, {
+        title: result.updateFields.title || undefined,
+        categoryName: result.updateFields.categoryName || undefined,
+        dueAt: result.updateFields.dueAt !== undefined ? result.updateFields.dueAt : undefined,
+        hasExplicitTime: result.updateFields.hasExplicitTime,
+        isFavourite: result.updateFields.isFavourite,
+        status: result.updateFields.status,
+        recurrence: result.updateFields.recurrence,
+        recurrenceIntervalDays: result.updateFields.recurrenceIntervalDays,
+      });
+      setWorkspace((prev) =>
+        prev
+          ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+          : prev,
+      );
+      showToast('Updated ✓', updated.title);
+      return { handled: true };
+    }
+
+    // 4. CLARIFY or low confidence
+    if (result.intent === 'clarify' || result.confidence === 'low' || !result.title?.trim()) {
+      return {
+        handled: false,
+        keepOpenWithClarification:
+          result.clarificationQuestion ||
+          'Please confirm the title or time below before saving.',
+      };
+    }
+
+    // 5. CREATE intent — Automatic Saving Rule
+    if (workspace.profile.autoSaveVoice && result.confidence === 'high') {
+      const itemType: ItemType = result.itemType || (result.dueAt ? 'reminder' : 'task');
+      const { item, deduplicated } = await supabaseRepo.createItem(
+        authUser.id,
+        workspace.categories,
+        {
+          title: result.title.trim(),
+          description: result.description || '',
+          itemType,
+          categoryName: result.categoryName || 'Inbox',
+          dueAt: result.dueAt ?? null,
+          hasExplicitTime: Boolean(result.dueAt && result.hasExplicitTime),
+          recurrence: result.recurrence || 'none',
+          recurrenceIntervalDays: result.recurrenceIntervalDays ?? null,
+          isFavourite: Boolean(result.isFavourite),
+          deduplicate: true,
+        },
+      );
+
+      if (!deduplicated) {
+        setWorkspace((prev) => (prev ? { ...prev, items: [item, ...prev.items] } : prev));
+      }
+
+      const catName =
+        workspace.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
+      const dueStr = formatFriendlyDue(item.dueAt, item.hasExplicitTime, tz);
+      const label =
+        item.itemType === 'idea'
+          ? 'Idea saved ✓'
+          : item.itemType === 'note'
+            ? 'Note saved ✓'
+            : item.itemType === 'reminder'
+              ? 'Reminder saved ✓'
+              : 'Task saved ✓';
+      showToast(label, dueStr ? `${catName} · ${dueStr}` : catName);
+      return { handled: true };
+    }
+
+    return {
+      handled: false,
+      keepOpenWithClarification:
+        result.clarificationQuestion || 'Review the details below and tap Save.',
+    };
+  };
+
+  // Home Quick Capture text submit
+  const handleHomeQuickCapture = async (text: string, useAi: boolean) => {
+    if (!workspace || !authUser) return;
+    if (useAi) {
+      try {
+        const { interpretation } = await aiApi.interpretCommand({
+          transcript: text,
+          timezone: workspace.profile.timezone || 'Asia/Kolkata',
+          voiceLanguage: workspace.profile.voiceLanguage || 'auto',
+          categories: workspace.categories,
+          recentItems: workspace.items,
+        });
+        const outcome = await handleVoiceInterpretation(interpretation);
+        if (!outcome.handled) {
+          openQuickAdd();
+        }
+      } catch (err: unknown) {
+        showToast('AI unavailable', err instanceof Error ? err.message : 'Please try again.');
+      }
+      return;
+    }
+
+    const suggestedId = suggestCategoryId(text, workspace.categories);
+    const inbox =
+      workspace.categories.find((c) => c.isSystemInbox || c.name.toLowerCase() === 'inbox') ||
+      workspace.categories[0];
+    const targetCatId = suggestedId || inbox?.id;
+    const { item } = await supabaseRepo.createItem(authUser.id, workspace.categories, {
+      title: text,
+      itemType: 'task',
+      categoryId: targetCatId,
+    });
+    setWorkspace((prev) => (prev ? { ...prev, items: [item, ...prev.items] } : prev));
+    const catName =
+      workspace.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
+    showToast('Task saved ✓', catName);
+  };
+
+  // Category CRUD handlers
+  const handleCreateCategory = async (data: {
+    name: string;
+    icon: CategoryIconName;
+    color: string;
+  }) => {
+    if (!workspace || !authUser) return;
+    const category = await supabaseRepo.createCategory(authUser.id, {
+      ...data,
+      sortOrder: workspace.categories.length,
+    });
+    setWorkspace((prev) =>
+      prev ? { ...prev, categories: [...prev.categories, category] } : prev,
+    );
+    showToast('Category created', category.name);
+  };
+
+  const handleUpdateCategory = async (
+    id: string,
+    data: { name?: string; icon?: CategoryIconName; color?: string },
+  ) => {
+    if (!authUser) return;
+    const category = await supabaseRepo.updateCategory(authUser.id, id, data);
+    setWorkspace((prev) =>
+      prev
+        ? {
+            ...prev,
+            categories: prev.categories.map((c) => (c.id === category.id ? category : c)),
+          }
+        : prev,
+    );
+    showToast('Category updated', category.name);
+  };
+
+  const handleDeleteCategory = async (id: string) => {
+    if (!workspace || !authUser) return;
+    const inbox =
+      workspace.categories.find((c) => c.isSystemInbox || c.name.toLowerCase() === 'inbox') ||
+      workspace.categories[0];
+    if (!inbox) return;
+    await supabaseRepo.deleteCategory(authUser.id, id, inbox.id);
+    setWorkspace((prev) =>
+      prev
+        ? {
+            ...prev,
+            categories: prev.categories.filter((c) => c.id !== id),
+            items: prev.items.map((i) =>
+              i.categoryId === id ? { ...i, categoryId: inbox.id } : i,
+            ),
+          }
+        : prev,
+    );
+    showToast('Category deleted', 'Its items were moved safely to Inbox.');
+  };
+
+  const handleUpdateProfile = async (data: {
+    displayName?: string;
+    timezone?: string;
+    voiceLanguage?: VoiceLanguage;
+    voiceCaptureMode?: VoiceCaptureMode;
+    autoSaveVoice?: boolean;
+    notificationsEnabled?: boolean;
+  }) => {
+    if (!authUser) return;
+    const profile = await supabaseRepo.updateProfile(authUser.id, data);
+    setWorkspace((prev) => (prev ? { ...prev, profile } : prev));
+  };
+
+  const handleSignOut = async () => {
+    await supabase.auth.signOut();
+    setWorkspace(null);
+    setAuthUser(null);
+    setActiveTab('home');
+    setSelectedCategoryId(null);
+  };
+
+  if (bootLoading) {
+    return (
+      <div className="min-h-screen bg-canvas flex items-center justify-center">
+        <div className="space-y-3 text-center">
+          <div className="w-10 h-10 rounded-2xl bg-surface border border-edge-strong mx-auto animate-pulse" />
+          <p className="text-xs text-ink-muted">Loading Kova…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return <AuthScreen />;
+  }
+
+  if (needsSchemaSetup) {
+    return (
+      <SchemaSetupScreen
+        email={authUser.email || 'Account'}
+        onRetry={() => loadWorkspaceForUser(authUser)}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="min-h-screen bg-canvas text-ink flex items-center justify-center px-4">
+        <div className="max-w-md w-full rounded-3xl bg-surface border border-edge-strong p-6 text-center space-y-4">
+          <p className="text-sm font-medium text-ink">Couldn’t load your workspace</p>
+          <p className="text-xs text-rose-500 dark:text-rose-400">{loadError}</p>
+          <div className="flex gap-2 justify-center">
+            <button
+              type="button"
+              onClick={() => void loadWorkspaceForUser(authUser)}
+              className="h-10 px-4 rounded-xl bg-[#8215F5] text-white text-xs font-medium cursor-pointer"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="h-10 px-4 rounded-xl bg-elevated text-ink text-xs font-medium cursor-pointer"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!workspace) {
+    return (
+      <div className="min-h-screen bg-canvas flex items-center justify-center">
+        <p className="text-xs text-ink-muted">Syncing Supabase workspace…</p>
+      </div>
+    );
+  }
+
+  const tz = workspace.profile.timezone || 'Asia/Kolkata';
+
+  return (
+    <div className="min-h-screen bg-canvas text-ink flex flex-col">
+      <TopBar
+        activeTab={activeTab}
+        onGoHome={() => {
+          setActiveTab('home');
+          setSelectedCategoryId(null);
+        }}
+        onOpenVoice={() => openQuickAdd({ voice: true })}
+        onOpenSettings={() => setActiveTab('settings')}
+      />
+
+      <OfflineIndicator />
+
+      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-32">
+        {activeTab === 'home' && (
+          <HomeDashboard
+            profile={workspace.profile}
+            categories={workspace.categories}
+            items={workspace.items}
+            onQuickTextCapture={handleHomeQuickCapture}
+            onOpenVoice={() => openQuickAdd({ voice: true })}
+            onOpenQuickAdd={(opts) => openQuickAdd(opts)}
+            onOpenCategory={(catId) => {
+              setSelectedCategoryId(catId);
+              setActiveTab('categories');
+            }}
+            onToggleComplete={handleToggleComplete}
+            onToggleFavourite={handleToggleFavourite}
+            onEditItem={openEditItem}
+            onDeleteItem={handleDeleteItem}
+            onSnooze={handleSnooze}
+            onOpenLibrary={() => setActiveTab('library')}
+          />
+        )}
+
+        {activeTab === 'library' && (
+          <LibraryView
+            items={workspace.items}
+            categories={workspace.categories}
+            timezone={tz}
+            state={libraryState}
+            onChangeState={(patch) => setLibraryState((prev) => ({ ...prev, ...patch }))}
+            onToggleComplete={handleToggleComplete}
+            onToggleFavourite={handleToggleFavourite}
+            onEditItem={openEditItem}
+            onDeleteItem={handleDeleteItem}
+            onSnooze={handleSnooze}
+            onOpenQuickAdd={() => openQuickAdd()}
+          />
+        )}
+
+        {activeTab === 'categories' && (
+          <CategoriesView
+            categories={workspace.categories}
+            items={workspace.items}
+            timezone={tz}
+            selectedCategoryId={selectedCategoryId}
+            onSelectCategory={setSelectedCategoryId}
+            onCreateCategory={handleCreateCategory}
+            onUpdateCategory={handleUpdateCategory}
+            onDeleteCategory={handleDeleteCategory}
+            onOpenQuickAddInCategory={(catId) => openQuickAdd({ categoryId: catId })}
+            onToggleComplete={handleToggleComplete}
+            onToggleFavourite={handleToggleFavourite}
+            onEditItem={openEditItem}
+            onDeleteItem={handleDeleteItem}
+            onSnooze={handleSnooze}
+          />
+        )}
+
+        {activeTab === 'favourites' && (
+          <FavouritesView
+            items={workspace.items}
+            categories={workspace.categories}
+            timezone={tz}
+            onToggleComplete={handleToggleComplete}
+            onToggleFavourite={handleToggleFavourite}
+            onEditItem={openEditItem}
+            onDeleteItem={handleDeleteItem}
+            onSnooze={handleSnooze}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            profile={workspace.profile}
+            onUpdateProfile={handleUpdateProfile}
+            onOpenCategories={() => {
+              setSelectedCategoryId(null);
+              setActiveTab('categories');
+            }}
+            onExportData={() => {
+              supabaseRepo.downloadWorkspaceExport(workspace);
+              showToast('Export downloaded', 'Your JSON backup is ready.');
+            }}
+            onSignOut={handleSignOut}
+            onNotify={(title, subtitle) => showToast(title, subtitle)}
+          />
+        )}
+      </main>
+
+      <BottomNav
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          if (tab !== 'categories') setSelectedCategoryId(null);
+        }}
+        onOpenQuickAdd={() => openQuickAdd()}
+      />
+
+      <QuickAddSheet
+        open={quickAddOpen}
+        editingItem={editingItem}
+        autoStartVoice={quickAddVoiceStart}
+        defaultCategoryId={quickAddDefaults.categoryId}
+        defaultItemType={quickAddDefaults.itemType}
+        categories={workspace.categories}
+        items={workspace.items}
+        profile={workspace.profile}
+        onClose={() => {
+          setQuickAddOpen(false);
+          setEditingItem(null);
+          setQuickAddVoiceStart(false);
+        }}
+        onSaveManual={handleSaveManual}
+        onVoiceInterpretation={handleVoiceInterpretation}
+        onAddExtraReminder={handleAddExtraReminder}
+        onDeleteReminder={handleDeleteReminder}
+        onDeleteItem={handleDeleteItem}
+      />
+
+      {/* Sleek confirmation & reminder toast */}
+      {toast && (
+        <div
+          key={toast.id}
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-24 md:bottom-24 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-sm rounded-2xl bg-surface border border-edge-strong shadow-2xl px-4 py-3 flex items-center gap-3"
+        >
+          {toast.isReminderAlert ? (
+            <Bell className="w-4 h-4 text-accent-soft shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-500 dark:text-emerald-400 shrink-0" />
+          )}
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-ink truncate">{toast.title}</p>
+            {toast.subtitle && (
+              <p className="text-xs text-ink-muted truncate tabular-nums">{toast.subtitle}</p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="w-7 h-7 rounded-lg flex items-center justify-center text-ink-muted hover:text-ink cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function findMatchingItem(
+  items: Item[],
+  targetItemId?: string | null,
+  query?: string | null,
+): Item | null {
+  if (targetItemId) {
+    const exact = items.find((i) => i.id === targetItemId);
+    if (exact) return exact;
+  }
+  if (!query) return null;
+  const q = query.trim().toLowerCase();
+  if (!q) return null;
+  const tokens = q.split(/\s+/).filter((t) => t.length > 2);
+  let best: { item: Item; score: number } | null = null;
+  for (const item of items) {
+    const haystack = `${item.title} ${item.description}`.toLowerCase();
+    let score = 0;
+    if (haystack.includes(q)) score += 10;
+    for (const tok of tokens) {
+      if (haystack.includes(tok)) score += 2;
+    }
+    if (item.status === 'pending' && score > 0) score += 1;
+    if (score > 0 && (!best || score > best.score)) {
+      best = { item, score };
+    }
+  }
+  return best?.item || null;
+}

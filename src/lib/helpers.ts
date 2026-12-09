@@ -1,0 +1,288 @@
+import type { Category, Item, RecurrenceType } from '../shared/types.ts';
+
+export function getGreeting(timezone: string): string {
+  try {
+    const hourStr = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour: 'numeric',
+      hour12: false,
+    }).format(new Date());
+    const hour = Number.parseInt(hourStr, 10);
+    if (hour < 5) return 'Good night';
+    if (hour < 12) return 'Good morning';
+    if (hour < 17) return 'Good afternoon';
+    return 'Good evening';
+  } catch {
+    const hour = new Date().getHours();
+    if (hour < 12) return 'Good morning';
+    if (hour < 17) return 'Good afternoon';
+    return 'Good evening';
+  }
+}
+
+export function formatCurrentDate(timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+    }).format(new Date());
+  } catch {
+    return new Date().toLocaleDateString('en-US', {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+    });
+  }
+}
+
+function getYmdInTimezone(date: Date, timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+export function isDateToday(iso: string | null, timezone: string): boolean {
+  if (!iso) return false;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return false;
+  return getYmdInTimezone(d, timezone) === getYmdInTimezone(new Date(), timezone);
+}
+
+export function isDateTomorrow(iso: string | null, timezone: string): boolean {
+  if (!iso) return false;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return false;
+  const tomorrow = new Date(Date.now() + 86_400_000);
+  return getYmdInTimezone(d, timezone) === getYmdInTimezone(tomorrow, timezone);
+}
+
+export function isItemOverdue(item: Item, timezone: string): boolean {
+  if (item.status === 'completed' || !item.dueAt) return false;
+  const due = new Date(item.dueAt);
+  if (Number.isNaN(due.getTime())) return false;
+  const now = new Date();
+  if (item.hasExplicitTime) {
+    return due.getTime() < now.getTime();
+  }
+  return getYmdInTimezone(due, timezone) < getYmdInTimezone(now, timezone);
+}
+
+export function isItemUpcoming(item: Item, timezone: string): boolean {
+  if (item.status === 'completed' || !item.dueAt) return false;
+  const due = new Date(item.dueAt);
+  if (Number.isNaN(due.getTime())) return false;
+  return getYmdInTimezone(due, timezone) > getYmdInTimezone(new Date(), timezone);
+}
+
+export function formatFriendlyDue(
+  iso: string | null,
+  hasExplicitTime: boolean,
+  timezone: string,
+): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const timeStr = hasExplicitTime
+    ? new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone,
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(date)
+    : '';
+
+  if (isDateToday(iso, timezone)) {
+    return timeStr ? `Today · ${timeStr}` : 'Today';
+  }
+  if (isDateTomorrow(iso, timezone)) {
+    return timeStr ? `Tomorrow · ${timeStr}` : 'Tomorrow';
+  }
+
+  const dayStr = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  }).format(date);
+
+  return timeStr ? `${dayStr} · ${timeStr}` : dayStr;
+}
+
+export function formatTimeOnly(iso: string | null, timezone: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(d);
+}
+
+export function formatRecurrenceLabel(
+  recurrence?: RecurrenceType,
+  intervalDays?: number | null,
+): string {
+  if (!recurrence || recurrence === 'none') return '';
+  if (recurrence === 'daily') return 'Repeats daily';
+  if (recurrence === 'weekly') return 'Repeats weekly';
+  if (recurrence === 'monthly') return 'Repeats monthly';
+  if (recurrence === 'custom') {
+    const n = intervalDays || 2;
+    return `Every ${n} day${n === 1 ? '' : 's'}`;
+  }
+  return '';
+}
+
+export function toDateTimeLocalValue(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
+    d.getMinutes(),
+  )}`;
+}
+
+const CATEGORY_KEYWORDS: Array<{ match: string[]; keywords: string[] }> = [
+  {
+    match: ['youtube'],
+    keywords: [
+      'youtube',
+      'video',
+      'script',
+      'thumbnail',
+      'upload',
+      'shorts',
+      'vlog',
+      'channel',
+      'edit',
+      'shoot',
+      'b-roll',
+      'sponsor',
+      'unboxing',
+      'comparison video',
+      'review video',
+    ],
+  },
+  {
+    match: ['iqoo', 'iqoo community'],
+    keywords: [
+      'iqoo',
+      'community',
+      'moderator',
+      'fan meet',
+      'meetup',
+      'iqoo team',
+      'ranger',
+      'forum',
+      'thread',
+      'giveaway',
+      'contest',
+    ],
+  },
+  {
+    match: ['grovity'],
+    keywords: [
+      'grovity',
+      'website',
+      'client',
+      'marketing',
+      'campaign',
+      'agency',
+      'brand',
+      'seo',
+      'ads',
+      'landing page',
+      'invoice',
+      'proposal',
+      'pitch',
+      'lead',
+    ],
+  },
+  {
+    match: ['personal'],
+    keywords: [
+      'electricity',
+      'bill',
+      'rent',
+      'gym',
+      'workout',
+      'doctor',
+      'dentist',
+      'medicine',
+      'groceries',
+      'family',
+      'mom',
+      'dad',
+      'home',
+      'bank',
+      'personal',
+      'appointment',
+      'haircut',
+      'pay ',
+    ],
+  },
+];
+
+export function suggestCategoryId(text: string, categories: Category[]): string | null {
+  const lower = text.trim().toLowerCase();
+  if (!lower || lower.length < 3) return null;
+
+  // Direct category name match first (supports custom categories too!)
+  for (const cat of categories) {
+    if (cat.isSystemInbox) continue;
+    if (lower.includes(cat.name.toLowerCase())) {
+      return cat.id;
+    }
+  }
+
+  // Domain keyword match
+  for (const rule of CATEGORY_KEYWORDS) {
+    if (rule.keywords.some((kw) => lower.includes(kw))) {
+      const cat = categories.find((c) =>
+        rule.match.some((m) => c.name.toLowerCase().includes(m)),
+      );
+      if (cat) return cat.id;
+    }
+  }
+
+  return null;
+}
+
+export const COMMON_TIMEZONES = [
+  'Asia/Kolkata',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Europe/London',
+  'Europe/Berlin',
+  'America/New_York',
+  'America/Chicago',
+  'America/Los_Angeles',
+  'Australia/Sydney',
+  'UTC',
+];
+
+export const CATEGORY_COLOR_SWATCHES = [
+  '#8215F5',
+  '#EF4444',
+  '#F59E0B',
+  '#10B981',
+  '#3B82F6',
+  '#EC4899',
+  '#6366F1',
+  '#14B8A6',
+  '#A1A1B5',
+];

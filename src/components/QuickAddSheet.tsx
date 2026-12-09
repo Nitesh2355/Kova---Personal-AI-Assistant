@@ -1,0 +1,834 @@
+import {
+  Bell,
+  Calendar,
+  Check,
+  Clock,
+  Loader2,
+  Mic,
+  Plus,
+  Repeat,
+  Sparkles,
+  Square,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useVoiceAssistant } from '../hooks/useVoiceAssistant.ts';
+import { aiApi } from '../lib/api.ts';
+import {
+  formatFriendlyDue,
+  suggestCategoryId,
+  toDateTimeLocalValue,
+} from '../lib/helpers.ts';
+import type {
+  Category,
+  Item,
+  ItemType,
+  Profile,
+  RecurrenceType,
+  VoiceInterpretationResult,
+} from '../shared/types.ts';
+import { CategoryIcon } from './CategoryIcon.tsx';
+
+interface QuickAddSheetProps {
+  open: boolean;
+  editingItem: Item | null;
+  autoStartVoice?: boolean;
+  defaultCategoryId?: string | null;
+  defaultItemType?: ItemType;
+  categories: Category[];
+  items: Item[];
+  profile: Profile;
+  onClose: () => void;
+  onSaveManual: (payload: {
+    id?: string;
+    title: string;
+    description: string;
+    itemType: ItemType;
+    categoryId: string;
+    isFavourite: boolean;
+    dueAt: string | null;
+    hasExplicitTime: boolean;
+    recurrence: RecurrenceType;
+    recurrenceIntervalDays: number | null;
+    extraReminderTimes?: string[];
+  }) => Promise<void>;
+  onVoiceInterpretation: (
+    result: VoiceInterpretationResult,
+  ) => Promise<{ handled: boolean; keepOpenWithClarification?: string }>;
+  onAddExtraReminder?: (itemId: string, scheduledAt: string) => Promise<void>;
+  onDeleteReminder?: (reminderId: string) => Promise<void>;
+  onDeleteItem?: (item: Item) => Promise<void>;
+}
+
+const ITEM_TYPES: Array<{ id: ItemType; label: string }> = [
+  { id: 'task', label: 'Task' },
+  { id: 'idea', label: 'Idea' },
+  { id: 'note', label: 'Note' },
+  { id: 'reminder', label: 'Reminder' },
+];
+
+const RECURRENCE_OPTIONS: Array<{ id: RecurrenceType; label: string }> = [
+  { id: 'none', label: 'No repeat' },
+  { id: 'daily', label: 'Daily' },
+  { id: 'weekly', label: 'Weekly' },
+  { id: 'monthly', label: 'Monthly' },
+  { id: 'custom', label: 'Custom' },
+];
+
+export function QuickAddSheet({
+  open,
+  editingItem,
+  autoStartVoice = false,
+  defaultCategoryId = null,
+  defaultItemType = 'task',
+  categories,
+  items,
+  profile,
+  onClose,
+  onSaveManual,
+  onVoiceInterpretation,
+  onAddExtraReminder,
+  onDeleteReminder,
+  onDeleteItem,
+}: QuickAddSheetProps) {
+  const inboxCat =
+    categories.find((c) => c.isSystemInbox || c.name.toLowerCase() === 'inbox') || categories[0];
+
+  const [itemType, setItemType] = useState<ItemType>('task');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [showDescription, setShowDescription] = useState(false);
+  const [categoryId, setCategoryId] = useState<string>(inboxCat?.id || '');
+  const [categoryTouched, setCategoryTouched] = useState(false);
+  const [suggestedCatId, setSuggestedCatId] = useState<string | null>(null);
+  const [dueLocal, setDueLocal] = useState('');
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [recurrence, setRecurrence] = useState<RecurrenceType>('none');
+  const [customInterval, setCustomInterval] = useState(3);
+  const [isFavourite, setIsFavourite] = useState(false);
+  const [extraReminderLocal, setExtraReminderLocal] = useState('');
+  const [pendingExtraReminders, setPendingExtraReminders] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [clarification, setClarification] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const autoStartedRef = useRef(false);
+
+  const runAiInterpretation = useCallback(
+    async (spokenText: string) => {
+      setAiBusy(true);
+      setFormError(null);
+      setClarification(null);
+      try {
+        const { interpretation } = await aiApi.interpretCommand({
+          transcript: spokenText,
+          timezone: profile.timezone || 'Asia/Kolkata',
+          voiceLanguage: profile.voiceLanguage || 'auto',
+          categories,
+          recentItems: items,
+        });
+        const outcome = await onVoiceInterpretation(interpretation);
+        if (outcome.handled) {
+          onClose();
+          return;
+        }
+        if (interpretation.itemType) setItemType(interpretation.itemType);
+        if (interpretation.title) setTitle(interpretation.title);
+        else if (!title) setTitle(spokenText);
+        if (interpretation.description) {
+          setDescription(interpretation.description);
+          setShowDescription(true);
+        }
+        if (interpretation.categoryName) {
+          const matched = categories.find(
+            (c) => c.name.toLowerCase() === interpretation.categoryName!.toLowerCase(),
+          );
+          if (matched) {
+            setCategoryId(matched.id);
+            setCategoryTouched(true);
+          }
+        }
+        if (interpretation.dueAt) {
+          setDueLocal(toDateTimeLocalValue(interpretation.dueAt));
+          setShowSchedule(true);
+        }
+        if (interpretation.recurrence) {
+          setRecurrence(interpretation.recurrence);
+          if (interpretation.recurrenceIntervalDays) {
+            setCustomInterval(interpretation.recurrenceIntervalDays);
+          }
+        }
+        if (interpretation.isFavourite) {
+          setIsFavourite(true);
+        }
+        if (outcome.keepOpenWithClarification) {
+          setClarification(outcome.keepOpenWithClarification);
+        }
+      } catch (err: unknown) {
+        setFormError(
+          err instanceof Error
+            ? err.message
+            : 'Could not process voice command. You can save manually below.',
+        );
+        if (!title) setTitle(spokenText);
+      } finally {
+        setAiBusy(false);
+      }
+    },
+    [categories, items, onClose, onVoiceInterpretation, profile.timezone, profile.voiceLanguage, title],
+  );
+
+  const voice = useVoiceAssistant({
+    language: profile.voiceLanguage,
+    captureMode: profile.voiceCaptureMode,
+    onTranscriptReady: runAiInterpretation,
+  });
+
+  useEffect(() => {
+    if (!open) {
+      autoStartedRef.current = false;
+      voice.cancelListening();
+      return;
+    }
+
+    setFormError(null);
+    setClarification(null);
+    setExtraReminderLocal('');
+    setPendingExtraReminders([]);
+
+    if (editingItem) {
+      setItemType(editingItem.itemType);
+      setTitle(editingItem.title);
+      setDescription(editingItem.description || '');
+      setShowDescription(Boolean(editingItem.description));
+      setCategoryId(editingItem.categoryId || inboxCat?.id || '');
+      setCategoryTouched(true);
+      setSuggestedCatId(null);
+      setDueLocal(toDateTimeLocalValue(editingItem.dueAt));
+      setShowSchedule(Boolean(editingItem.dueAt || editingItem.itemType === 'reminder'));
+      const firstRem = editingItem.reminders?.[0];
+      setRecurrence(firstRem?.recurrence || 'none');
+      setCustomInterval(firstRem?.recurrenceIntervalDays || 3);
+      setIsFavourite(editingItem.isFavourite);
+    } else {
+      setItemType(defaultItemType);
+      setTitle('');
+      setDescription('');
+      setShowDescription(false);
+      const initialCat = defaultCategoryId || inboxCat?.id || '';
+      setCategoryId(initialCat);
+      setCategoryTouched(Boolean(defaultCategoryId));
+      setSuggestedCatId(null);
+      setDueLocal('');
+      setShowSchedule(defaultItemType === 'reminder');
+      setRecurrence('none');
+      setCustomInterval(3);
+      setIsFavourite(false);
+
+      if (autoStartVoice && !autoStartedRef.current) {
+        autoStartedRef.current = true;
+        setTimeout(() => {
+          void voice.startListening();
+        }, 120);
+      } else {
+        setTimeout(() => {
+          titleInputRef.current?.focus();
+        }, 80);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, editingItem?.id, autoStartVoice, defaultCategoryId, defaultItemType]);
+
+  useEffect(() => {
+    if (editingItem || categoryTouched) return;
+    const suggested = suggestCategoryId(`${title} ${description}`, categories);
+    setSuggestedCatId(suggested);
+    if (suggested) {
+      setCategoryId(suggested);
+    } else if (inboxCat) {
+      setCategoryId(inboxCat.id);
+    }
+  }, [title, description, categories, categoryTouched, editingItem, inboxCat]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const applyQuickPreset = (preset: 'evening' | 'tomorrow10' | 'nextMon') => {
+    const d = new Date();
+    if (preset === 'evening') {
+      d.setHours(18, 0, 0, 0);
+      if (d.getTime() < Date.now()) d.setDate(d.getDate() + 1);
+    } else if (preset === 'tomorrow10') {
+      d.setDate(d.getDate() + 1);
+      d.setHours(10, 0, 0, 0);
+    } else {
+      const daysUntilMon = ((8 - d.getDay()) % 7) || 7;
+      d.setDate(d.getDate() + daysUntilMon);
+      d.setHours(9, 0, 0, 0);
+    }
+    setDueLocal(toDateTimeLocalValue(d.toISOString()));
+    setShowSchedule(true);
+  };
+
+  const handleAddExtraReminder = async () => {
+    if (!extraReminderLocal) return;
+    const parsed = new Date(extraReminderLocal);
+    if (Number.isNaN(parsed.getTime())) return;
+    const iso = parsed.toISOString();
+    if (editingItem && onAddExtraReminder) {
+      await onAddExtraReminder(editingItem.id, iso);
+    } else {
+      setPendingExtraReminders((prev) => [...prev, iso]);
+    }
+    setExtraReminderLocal('');
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      setFormError('Please enter a title.');
+      return;
+    }
+    setSaving(true);
+    setFormError(null);
+    try {
+      const dueIso = dueLocal ? new Date(dueLocal).toISOString() : null;
+      await onSaveManual({
+        id: editingItem?.id,
+        title: title.trim(),
+        description: description.trim(),
+        itemType,
+        categoryId: categoryId || inboxCat?.id || '',
+        isFavourite,
+        dueAt: dueIso,
+        hasExplicitTime: Boolean(dueIso),
+        recurrence: dueIso ? recurrence : 'none',
+        recurrenceIntervalDays: dueIso && recurrence === 'custom' ? customInterval : null,
+        extraReminderTimes: pendingExtraReminders,
+      });
+      onClose();
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : 'Could not save item.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const voiceBusy = voice.isBusy || aiBusy;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={editingItem ? 'Edit item' : 'Quick Add'}
+        className="w-full sm:max-w-[520px] max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-surface border border-edge-strong shadow-2xl pb-safe"
+      >
+        {/* Mobile grab handle */}
+        <div className="sm:hidden pt-3 pb-1 flex justify-center">
+          <div className="w-10 h-1 rounded-full bg-edge-strong" />
+        </div>
+
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-edge">
+          <h2 className="font-display text-base font-semibold text-ink">
+            {editingItem ? 'Edit item' : 'Quick capture'}
+          </h2>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setIsFavourite((v) => !v)}
+              aria-label={isFavourite ? 'Remove from favourites' : 'Mark as favourite'}
+              className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                isFavourite
+                  ? 'text-accent-soft bg-[#8215F5]/15'
+                  : 'text-ink-muted hover:text-ink hover:bg-tint'
+              }`}
+            >
+              <Star className="w-4 h-4" fill={isFavourite ? 'currentColor' : 'none'} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="w-9 h-9 rounded-xl flex items-center justify-center text-ink-muted hover:text-ink hover:bg-tint transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Prominent Voice Assistant Panel (Create mode) */}
+        {!editingItem && (
+          <div className="px-5 pt-4">
+            <div
+              className={`rounded-2xl border transition-colors p-4 ${
+                voice.isListening
+                  ? 'bg-[#8215F5]/12 border-[#8215F5]/45'
+                  : 'bg-surface-sub border-edge'
+              }`}
+            >
+              <div className="flex items-center gap-3.5">
+                <button
+                  type="button"
+                  disabled={voiceBusy}
+                  onClick={() => {
+                    if (voice.isListening) {
+                      voice.stopListening();
+                    } else {
+                      void voice.startListening();
+                    }
+                  }}
+                  aria-label={voice.isListening ? 'Stop listening' : 'Start voice assistant'}
+                  className={`w-13 h-13 rounded-full flex items-center justify-center shrink-0 transition-all duration-150 cursor-pointer ${
+                    voice.isListening
+                      ? 'bg-rose-500 hover:bg-rose-600 text-white shadow-[0_0_24px_rgba(244,63,94,0.4)]'
+                      : 'bg-[#8215F5] hover:bg-[#9333FA] text-white shadow-[0_6px_18px_rgba(130,21,245,0.38)]'
+                  } disabled:opacity-60`}
+                >
+                  {voiceBusy ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  ) : voice.isListening ? (
+                    <Square className="w-4 h-4 fill-current" />
+                  ) : (
+                    <Mic className="w-5 h-5" />
+                  )}
+                </button>
+
+                <div className="flex-1 min-w-0">
+                  {voice.isListening ? (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-ink">
+                          {voice.stage === 'requesting'
+                            ? 'Requesting microphone…'
+                            : 'Listening… tap stop when done'}
+                        </span>
+                        <div className="flex items-center gap-1 h-5" aria-hidden="true">
+                          {[0.5, 0.85, 1, 0.75, 0.55].map((weight, i) => {
+                            const dynamicH = Math.max(
+                              25,
+                              Math.min(100, (0.35 + voice.audioLevel * 0.9) * weight * 100),
+                            );
+                            return (
+                              <span
+                                key={i}
+                                className={`w-1 rounded-full bg-accent-soft transition-all duration-75 ${
+                                  voice.audioLevel < 0.05 ? 'animate-voice-bar' : ''
+                                }`}
+                                style={{
+                                  height: `${dynamicH}%`,
+                                  animationDelay: `${i * 0.12}s`,
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <p className="mt-1 text-xs text-accent-soft min-h-[16px] break-words">
+                        {voice.liveTranscript ||
+                          (voice.activeEngine === 'gemini_audio'
+                            ? 'Recording audio in English, Hindi, or Hinglish…'
+                            : 'Speak naturally — English, Hindi, or Hinglish')}
+                      </p>
+                    </>
+                  ) : voiceBusy ? (
+                    <>
+                      <p className="text-sm font-medium text-ink">
+                        {voice.stage === 'transcribing'
+                          ? 'Transcribing speech…'
+                          : 'Understanding your command…'}
+                      </p>
+                      {voice.liveTranscript && (
+                        <p className="mt-0.5 text-xs text-ink-muted truncate">
+                          “{voice.liveTranscript}”
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-medium text-ink">Speak to Kova</p>
+                      <p className="mt-0.5 text-xs text-ink-muted">
+                        English, Hindi &amp; Hinglish · Auto-saves when clear
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {voice.error && (
+                <p className="mt-3 text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
+                  {voice.error}
+                </p>
+              )}
+
+              {clarification && (
+                <div className="mt-3 rounded-xl bg-[#8215F5]/12 border border-[#8215F5]/30 px-3 py-2.5 text-xs text-ink">
+                  <span className="font-semibold text-accent-soft">Quick check: </span>
+                  {clarification}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Manual / Review Form */}
+        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+          {/* Type selector */}
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-canvas border border-edge">
+            {ITEM_TYPES.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setItemType(t.id);
+                  if (t.id === 'reminder') setShowSchedule(true);
+                }}
+                className={`h-9 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  itemType === t.id
+                    ? 'bg-elevated text-ink'
+                    : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Title input */}
+          <div>
+            <div className="relative">
+              <input
+                ref={titleInputRef}
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder={
+                  itemType === 'idea'
+                    ? 'Capture an idea…'
+                    : itemType === 'note'
+                      ? 'Write a note title…'
+                      : itemType === 'reminder'
+                        ? 'What should I remind you about?'
+                        : 'What needs to be done?'
+                }
+                className="w-full h-12 pl-4 pr-11 rounded-xl bg-canvas border border-edge-strong text-[15px] text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+              />
+              {!editingItem && title.trim().length > 4 && (
+                <button
+                  type="button"
+                  disabled={voiceBusy}
+                  onClick={() => void runAiInterpretation(title.trim())}
+                  title="Parse with AI (extract date, category & recurrence)"
+                  aria-label="Parse natural language command with AI"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg bg-[#8215F5]/15 hover:bg-[#8215F5]/30 text-accent-soft flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  {aiBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+            </div>
+
+            {!showDescription ? (
+              <button
+                type="button"
+                onClick={() => setShowDescription(true)}
+                className="mt-2 text-xs text-ink-muted hover:text-accent-soft transition-colors cursor-pointer"
+              >
+                + Add description or notes
+              </button>
+            ) : (
+              <textarea
+                rows={3}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Optional details…"
+                className="mt-2.5 w-full p-3.5 rounded-xl bg-canvas border border-edge-strong text-sm text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5] resize-none"
+              />
+            )}
+          </div>
+
+          {/* Category selection */}
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-medium text-ink-muted">Category</span>
+              {suggestedCatId && !categoryTouched && (
+                <span className="text-[11px] font-medium text-accent-soft">Auto-suggested</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+              {categories.map((cat) => {
+                const selected = categoryId === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setCategoryId(cat.id);
+                      setCategoryTouched(true);
+                      setSuggestedCatId(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      selected
+                        ? 'bg-[#8215F5]/15 border-[#8215F5]/60 text-ink'
+                        : 'bg-canvas border-edge text-ink-muted hover:text-ink hover:border-edge-strong'
+                    }`}
+                  >
+                    <CategoryIcon
+                      name={cat.icon}
+                      className="w-3.5 h-3.5"
+                      style={{ color: cat.color }}
+                    />
+                    <span>{cat.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Date, Time & Recurrence (Optional) */}
+          <div>
+            {!showSchedule ? (
+              <button
+                type="button"
+                onClick={() => setShowSchedule(true)}
+                className="inline-flex items-center gap-2 h-9 px-3 rounded-xl bg-canvas border border-edge-strong text-xs font-medium text-ink-soft hover:text-ink transition-colors cursor-pointer"
+              >
+                <Calendar className="w-3.5 h-3.5 text-accent-soft" />
+                <span>Add date &amp; reminder (optional)</span>
+              </button>
+            ) : (
+              <div className="rounded-2xl bg-surface-sub border border-edge p-3.5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-soft">
+                    <Clock className="w-3.5 h-3.5 text-accent-soft" />
+                    Date &amp; reminder time
+                  </span>
+                  {dueLocal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDueLocal('');
+                        setRecurrence('none');
+                      }}
+                      className="text-[11px] text-ink-muted hover:text-rose-500 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                {/* Quick presets */}
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => applyQuickPreset('evening')}
+                    className="h-8 px-2.5 rounded-lg bg-elevated hover:bg-elevated-hover text-[11px] font-medium text-ink-soft cursor-pointer"
+                  >
+                    Today 6:00 PM
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyQuickPreset('tomorrow10')}
+                    className="h-8 px-2.5 rounded-lg bg-elevated hover:bg-elevated-hover text-[11px] font-medium text-ink-soft cursor-pointer"
+                  >
+                    Tomorrow 10:00 AM
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyQuickPreset('nextMon')}
+                    className="h-8 px-2.5 rounded-lg bg-elevated hover:bg-elevated-hover text-[11px] font-medium text-ink-soft cursor-pointer"
+                  >
+                    Next Mon 9:00 AM
+                  </button>
+                </div>
+
+                <input
+                  type="datetime-local"
+                  value={dueLocal}
+                  onChange={(e) => setDueLocal(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl bg-surface border border-edge-strong text-sm text-ink focus:outline-none focus:border-[#8215F5] tabular-nums"
+                />
+
+                {dueLocal && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center gap-1.5 text-xs text-ink-muted">
+                      <Repeat className="w-3.5 h-3.5 text-accent-soft" />
+                      <span>Repeat</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {RECURRENCE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setRecurrence(opt.id)}
+                          className={`h-8 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                            recurrence === opt.id
+                              ? 'bg-[#8215F5] text-white'
+                              : 'bg-elevated text-ink-muted hover:text-ink'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {recurrence === 'custom' && (
+                      <div className="flex items-center gap-2 pt-1 text-xs text-ink-soft">
+                        <span>Every</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={customInterval}
+                          onChange={(e) =>
+                            setCustomInterval(Math.max(1, Number.parseInt(e.target.value, 10) || 1))
+                          }
+                          className="w-16 h-8 px-2 rounded-lg bg-surface border border-edge-strong text-center text-ink tabular-nums"
+                        />
+                        <span>days</span>
+                      </div>
+                    )}
+
+                    {/* Multiple reminders support */}
+                    <div className="pt-2 border-t border-edge space-y-2">
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-ink-muted">
+                        <Bell className="w-3 h-3" />
+                        Additional reminders
+                      </span>
+
+                      {editingItem?.reminders &&
+                        editingItem.reminders.slice(1).map((rem) => (
+                          <div
+                            key={rem.id}
+                            className="flex items-center justify-between text-xs text-ink-soft bg-surface border border-edge rounded-lg px-3 py-1.5"
+                          >
+                            <span className="tabular-nums">
+                              {formatFriendlyDue(rem.scheduledAt, true, profile.timezone)}
+                            </span>
+                            {onDeleteReminder && (
+                              <button
+                                type="button"
+                                onClick={() => void onDeleteReminder(rem.id)}
+                                className="text-ink-muted hover:text-rose-500 cursor-pointer"
+                                aria-label="Remove reminder"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+
+                      {pendingExtraReminders.map((iso, idx) => (
+                        <div
+                          key={`${iso}-${idx}`}
+                          className="flex items-center justify-between text-xs text-ink-soft bg-surface border border-edge rounded-lg px-3 py-1.5"
+                        >
+                          <span className="tabular-nums">
+                            {formatFriendlyDue(iso, true, profile.timezone)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingExtraReminders((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-ink-muted hover:text-rose-500 cursor-pointer"
+                            aria-label="Remove reminder"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="datetime-local"
+                          value={extraReminderLocal}
+                          onChange={(e) => setExtraReminderLocal(e.target.value)}
+                          className="flex-1 h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs text-ink tabular-nums"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleAddExtraReminder()}
+                          disabled={!extraReminderLocal}
+                          className="h-9 px-3 rounded-lg bg-elevated hover:bg-elevated-hover disabled:opacity-40 text-xs font-medium text-ink inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {formError && (
+            <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
+              {formError}
+            </p>
+          )}
+
+          {/* Footer actions */}
+          <div className="flex items-center justify-between gap-3 pt-1">
+            {editingItem && onDeleteItem ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  await onDeleteItem(editingItem);
+                  onClose();
+                }}
+                className="h-11 px-4 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Delete</span>
+              </button>
+            ) : (
+              <div />
+            )}
+
+            <button
+              type="submit"
+              disabled={saving || !title.trim()}
+              className="flex-1 sm:flex-none sm:min-w-[160px] h-11 px-5 rounded-xl bg-[#8215F5] hover:bg-[#9333FA] disabled:opacity-45 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              {saving ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>
+                    {editingItem
+                      ? 'Save changes'
+                      : `Save ${itemType.charAt(0).toUpperCase() + itemType.slice(1)}`}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

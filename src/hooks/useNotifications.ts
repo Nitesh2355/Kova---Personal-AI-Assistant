@@ -1,0 +1,84 @@
+import { useCallback, useEffect, useState } from 'react';
+
+export type NotificationState = 'unsupported' | 'denied' | 'default' | 'granted';
+
+export function useNotifications() {
+  const isSupported = typeof window !== 'undefined' && 'Notification' in window;
+  const [permission, setPermission] = useState<NotificationState>(() => {
+    if (!isSupported) return 'unsupported';
+    return Notification.permission;
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isSupported) {
+      setPermission(Notification.permission);
+    }
+  }, [isSupported]);
+
+  const requestPermission = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    if (!isSupported) {
+      const msg =
+        'Browser notifications are not supported on this device. Install Kova as a PWA on a supported browser to receive reminder alerts.';
+      setError(msg);
+      return { ok: false, message: msg };
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await Notification.requestPermission();
+      setPermission(result);
+      if (result === 'granted') {
+        return { ok: true, message: 'Reminder notifications enabled on this device.' };
+      }
+      const msg =
+        result === 'denied'
+          ? 'Notifications are blocked in your browser settings. Reminders cannot be delivered through system notifications until you allow them.'
+          : 'Notification permission was dismissed. Reminders cannot be delivered through system notifications until allowed.';
+      setError(msg);
+      return { ok: false, message: msg };
+    } catch {
+      const msg = 'Could not request notification permission in this browser.';
+      setError(msg);
+      return { ok: false, message: msg };
+    } finally {
+      setBusy(false);
+    }
+  }, [isSupported]);
+
+  const showNotification = useCallback(
+    async (title: string, body: string, tag?: string): Promise<boolean> => {
+      if (!isSupported || Notification.permission !== 'granted') return false;
+      try {
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && 'showNotification' in reg) {
+            await reg.showNotification(title, {
+              body,
+              icon: '/pwa-192x192.png',
+              badge: '/pwa-192x192.png',
+              tag: tag || 'kova-reminder',
+            });
+            return true;
+          }
+        }
+        new Notification(title, { body, icon: '/pwa-192x192.png', tag });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [isSupported],
+  );
+
+  return {
+    isSupported,
+    permission,
+    isGranted: permission === 'granted',
+    busy,
+    error,
+    requestPermission,
+    showNotification,
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Kova — Personal AI Assistant",
+  "description": "A fast, voice-first personal command center to capture tasks, ideas, notes, and smart reminders across every area of life.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
