@@ -729,11 +729,16 @@ export default function App() {
         }}
         onOpenVoice={() => openQuickAdd({ voice: true })}
         onOpenSettings={() => setActiveTab('settings')}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          if (tab !== 'categories') setSelectedCategoryId(null);
+        }}
+        onOpenQuickAdd={() => openQuickAdd()}
       />
 
       <OfflineIndicator />
 
-      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-32">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 lg:pt-8 pb-28 lg:pb-10">
         <Suspense fallback={<div className="min-h-[35vh] flex items-center justify-center text-xs text-ink-muted">Loading…</div>}>
         {activeTab === 'home' && (
           <HomeDashboard
