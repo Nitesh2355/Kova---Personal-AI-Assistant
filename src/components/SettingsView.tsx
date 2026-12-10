@@ -174,7 +174,7 @@ export function SettingsView({
 
         <p className="text-xs text-ink-muted">
           {preference === 'system'
-            ? `Following your device setting — currently showing ${resolvedTheme === 'dark' ? 'Dark' : 'Light'} mode.`
+            ? `Following your device setting - currently showing ${resolvedTheme === 'dark' ? 'Dark' : 'Light'} mode.`
             : `Manually set to ${resolvedTheme === 'dark' ? 'Dark' : 'Light'} mode.`}
         </p>
       </section>

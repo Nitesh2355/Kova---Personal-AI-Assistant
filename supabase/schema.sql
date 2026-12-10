@@ -1,4 +1,4 @@
--- Kova Personal AI Assistant — Supabase PostgreSQL Schema
+-- Kova Personal AI Assistant - Supabase PostgreSQL Schema
 -- Run this once in your Supabase Dashboard → SQL Editor.
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";

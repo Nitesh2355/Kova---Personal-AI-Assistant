@@ -91,7 +91,7 @@ export function OfflineIndicator() {
   return (
     <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-xl bg-amber-500/15 border border-amber-500/35 backdrop-blur-md px-3.5 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
       <WifiOff className="w-3.5 h-3.5" />
-      <span>Offline mode — changes will need a connection to sync</span>
+      <span>Offline mode - changes will need a connection to sync</span>
     </div>
   );
 }

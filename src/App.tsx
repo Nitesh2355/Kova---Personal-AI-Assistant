@@ -497,7 +497,7 @@ export default function App() {
       };
     }
 
-    // 5. CREATE intent — Automatic Saving Rule
+    // 5. CREATE intent - Automatic Saving Rule
     if (workspace.profile.autoSaveVoice && result.confidence === 'high') {
       const itemType: ItemType = result.itemType || (result.dueAt ? 'reminder' : 'task');
       const { item, deduplicated } = await supabaseRepo.createItem(

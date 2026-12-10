@@ -446,7 +446,7 @@ export function QuickAddSheet({
                         {voice.liveTranscript ||
                           (voice.activeEngine === 'gemini_audio'
                             ? 'Recording audio in English, Hindi, or Hinglish…'
-                            : 'Speak naturally — English, Hindi, or Hinglish')}
+                            : 'Speak naturally - English, Hindi, or Hinglish')}
                       </p>
                     </>
                   ) : voiceBusy ? (

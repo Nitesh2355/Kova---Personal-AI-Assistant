@@ -371,7 +371,7 @@ export function HomeDashboard({
                   <Lightbulb className="w-4 h-4" />
                 </div>
                 <p className="text-xs text-ink-muted leading-relaxed">
-                  Capture video topics, campaign thoughts, or sudden sparks — ideas stay saved until
+                  Capture video topics, campaign thoughts, or sudden sparks - ideas stay saved until
                   you delete them.
                 </p>
               </div>

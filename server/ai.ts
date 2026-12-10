@@ -145,7 +145,7 @@ CRITICAL RULES:
 2. NEVER invent a date or time when the user did NOT mention any date, day, or time! If no date/time is mentioned (e.g. an idea, note, or undated task), set dueAt to null and hasExplicitTime to false.
 3. If the user mentions a day/date (like "tomorrow", "kal", "Friday", "next Monday") WITHOUT a clock time, set dueAt to that date at 09:00:00${isoOffset} and set hasExplicitTime to false. If they mention "subah" / "morning" without hour, use 09:00; "shaam" / "evening" -> 18:00; "raat" / "night" -> 21:00; "dopahar" / "afternoon" -> 14:00 (with hasExplicitTime=true).
 4. Always return dueAt as a full ISO 8601 string with the user's UTC offset (${isoOffset}), e.g. "2026-12-10T11:00:00+05:30".
-5. Always match categoryName to ONE exact name from User existing categories. If unsure, use "Inbox" — NEVER block saving just because category is unclear.
+5. Always match categoryName to ONE exact name from User existing categories. If unsure, use "Inbox" - NEVER block saving just because category is unclear.
 6. Clean up the title into crisp, natural English or Hinglish matching the user's tone (remove filler words like "remind me tomorrow at 11 AM to", "yaad dilana", "laga dena").
 7. Set confidence="high" whenever the core action/title is clear. ONLY set confidence="low" and provide a short clarificationQuestion (max 12 words) when an essential detail is genuinely ambiguous or incomprehensible (e.g. gibberish, or "remind me later" with zero task content).
 8. Detect recurrence accurately: "every day / roz / daily" -> "daily"; "every week / har hafte / weekly" -> "weekly"; "every month / har mahine / monthly" -> "monthly"; "every N days" -> "custom" with recurrenceIntervalDays=N; otherwise "none".`;

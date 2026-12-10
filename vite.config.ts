@@ -24,7 +24,7 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Kova — Personal AI Assistant',
+          name: 'Kova - Personal AI Assistant',
           short_name: 'Kova',
           description:
             'Fast, voice-first personal command center for tasks, ideas, notes, and reminders.',

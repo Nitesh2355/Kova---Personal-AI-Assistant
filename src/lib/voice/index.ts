@@ -26,7 +26,7 @@ export function resolveVoiceProvider(mode: VoiceCaptureMode): VoiceSpeechProvide
     return null;
   }
 
-  // 'auto' — Live browser transcription with seamless multilingual Gemini fallback
+  // 'auto' - Live browser transcription with seamless multilingual Gemini fallback
   if (browserAuto.isSupported()) return browserAuto;
   if (geminiAudio.isSupported()) return geminiAudio;
   return null;

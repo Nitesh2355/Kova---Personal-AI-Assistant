@@ -211,7 +211,7 @@ export function LibraryView({
             >
               <option value="newest">Newest first</option>
               <option value="due">Due date</option>
-              <option value="title">Title A–Z</option>
+              <option value="title">Title A-Z</option>
             </select>
           </div>
         </div>
