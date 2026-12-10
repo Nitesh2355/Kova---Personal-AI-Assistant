@@ -1,4 +1,11 @@
-import { FolderKanban, Home, ListChecks, Star, type LucideIcon } from 'lucide-react';
+import type { ComponentType } from 'react';
+import {
+  CategoriesNavIcon,
+  FavouritesNavIcon,
+  HomeNavIcon,
+  TasksNavIcon,
+  type NavIconProps,
+} from '../components/NavIcons.tsx';
 
 export type NavTab = 'home' | 'library' | 'categories' | 'favourites' | 'settings';
 export type PrimaryNavTab = Exclude<NavTab, 'settings'>;
@@ -6,14 +13,14 @@ export type PrimaryNavTab = Exclude<NavTab, 'settings'>;
 export interface NavItemConfig {
   id: PrimaryNavTab;
   label: string;
-  icon: LucideIcon;
+  icon: ComponentType<NavIconProps>;
 }
 
 export const PRIMARY_NAV_ITEMS: readonly NavItemConfig[] = [
-  { id: 'home', label: 'Home', icon: Home },
-  { id: 'library', label: 'Tasks', icon: ListChecks },
-  { id: 'categories', label: 'Categories', icon: FolderKanban },
-  { id: 'favourites', label: 'Favourites', icon: Star },
+  { id: 'home', label: 'Home', icon: HomeNavIcon },
+  { id: 'library', label: 'Tasks', icon: TasksNavIcon },
+  { id: 'categories', label: 'Categories', icon: CategoriesNavIcon },
+  { id: 'favourites', label: 'Favourites', icon: FavouritesNavIcon },
 ] as const;
 
 export const NAV_TAB_LABELS: Record<NavTab, string> = {

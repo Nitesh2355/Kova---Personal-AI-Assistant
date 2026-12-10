@@ -87,7 +87,7 @@ export function DesktopSidebar({
                   className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-r-full bg-[#8215F5]"
                 />
               )}
-              <Icon className="w-[18px] h-[18px] shrink-0" strokeWidth={isActive ? 2.25 : 1.8} />
+              <Icon active={isActive} className="w-[18px] h-[18px] shrink-0" />
               <span className="truncate">{item.label}</span>
             </button>
           );

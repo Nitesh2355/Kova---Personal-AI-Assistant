@@ -30,10 +30,10 @@ export function BottomNav({ activeTab, onSelectTab, onOpenQuickAdd }: BottomNavP
         }`}
       >
         <Icon
+          active={isActive}
           className={`w-[21px] h-[21px] transition-transform duration-150 ${
             isActive ? 'scale-105' : ''
           }`}
-          strokeWidth={isActive ? 2.25 : 1.75}
         />
         <span className="text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
           {item.label}
