@@ -116,6 +116,8 @@ export function QuickAddSheet({
   const [formError, setFormError] = useState<string | null>(null);
 
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const titleRef = useRef(title);
+  titleRef.current = title;
   const autoStartedRef = useRef(false);
 
   const runAiInterpretation = useCallback(
@@ -138,7 +140,7 @@ export function QuickAddSheet({
         }
         if (interpretation.itemType) setItemType(interpretation.itemType);
         if (interpretation.title) setTitle(interpretation.title);
-        else if (!title) setTitle(spokenText);
+        else if (!titleRef.current) setTitle(spokenText);
         if (interpretation.description) {
           setDescription(interpretation.description);
           setShowDescription(true);
@@ -174,12 +176,12 @@ export function QuickAddSheet({
             ? err.message
             : 'Could not process voice command. You can save manually below.',
         );
-        if (!title) setTitle(spokenText);
+        if (!titleRef.current) setTitle(spokenText);
       } finally {
         setAiBusy(false);
       }
     },
-    [categories, items, onClose, onVoiceInterpretation, profile.timezone, profile.voiceLanguage, title],
+    [categories, items, onClose, onVoiceInterpretation, profile.timezone, profile.voiceLanguage],
   );
 
   const voice = useVoiceAssistant({
@@ -231,13 +233,15 @@ export function QuickAddSheet({
 
       if (autoStartVoice && !autoStartedRef.current) {
         autoStartedRef.current = true;
-        setTimeout(() => {
+        const timer = window.setTimeout(() => {
           void voice.startListening();
         }, 120);
+        return () => window.clearTimeout(timer);
       } else {
-        setTimeout(() => {
+        const timer = window.setTimeout(() => {
           titleInputRef.current?.focus();
         }, 80);
+        return () => window.clearTimeout(timer);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -304,7 +308,16 @@ export function QuickAddSheet({
     setSaving(true);
     setFormError(null);
     try {
-      const dueIso = dueLocal ? new Date(dueLocal).toISOString() : null;
+      let dueIso: string | null = null;
+      if (dueLocal) {
+        const parsedDue = new Date(dueLocal);
+        if (Number.isNaN(parsedDue.getTime())) {
+          setFormError('Please pick a valid date and time.');
+          setSaving(false);
+          return;
+        }
+        dueIso = parsedDue.toISOString();
+      }
       await onSaveManual({
         id: editingItem?.id,
         title: title.trim(),
@@ -375,120 +388,6 @@ export function QuickAddSheet({
           </div>
         </div>
 
-        {/* Prominent Voice Assistant Panel (Create mode) */}
-        {!editingItem && (
-          <div className="px-5 pt-4">
-            <div
-              className={`rounded-2xl border transition-colors p-4 ${
-                voice.isListening
-                  ? 'bg-[#8215F5]/12 border-[#8215F5]/45'
-                  : 'bg-surface-sub border-edge'
-              }`}
-            >
-              <div className="flex items-center gap-3.5">
-                <button
-                  type="button"
-                  disabled={voiceBusy}
-                  onClick={() => {
-                    if (voice.isListening) {
-                      voice.stopListening();
-                    } else {
-                      void voice.startListening();
-                    }
-                  }}
-                  aria-label={voice.isListening ? 'Stop listening' : 'Start voice assistant'}
-                  className={`w-13 h-13 rounded-full flex items-center justify-center shrink-0 transition-all duration-150 cursor-pointer ${
-                    voice.isListening
-                      ? 'bg-rose-500 hover:bg-rose-600 text-white shadow-[0_0_24px_rgba(244,63,94,0.4)]'
-                      : 'bg-[#8215F5] hover:bg-[#9333FA] text-white shadow-[0_6px_18px_rgba(130,21,245,0.38)]'
-                  } disabled:opacity-60`}
-                >
-                  {voiceBusy ? (
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                  ) : voice.isListening ? (
-                    <Square className="w-4 h-4 fill-current" />
-                  ) : (
-                    <Mic className="w-5 h-5" />
-                  )}
-                </button>
-
-                <div className="flex-1 min-w-0">
-                  {voice.isListening ? (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-medium text-ink">
-                          {voice.stage === 'requesting'
-                            ? 'Requesting microphone…'
-                            : 'Listening… tap stop when done'}
-                        </span>
-                        <div className="flex items-center gap-1 h-5" aria-hidden="true">
-                          {[0.5, 0.85, 1, 0.75, 0.55].map((weight, i) => {
-                            const dynamicH = Math.max(
-                              25,
-                              Math.min(100, (0.35 + voice.audioLevel * 0.9) * weight * 100),
-                            );
-                            return (
-                              <span
-                                key={i}
-                                className={`w-1 rounded-full bg-accent-soft transition-all duration-75 ${
-                                  voice.audioLevel < 0.05 ? 'animate-voice-bar' : ''
-                                }`}
-                                style={{
-                                  height: `${dynamicH}%`,
-                                  animationDelay: `${i * 0.12}s`,
-                                }}
-                              />
-                            );
-                          })}
-                        </div>
-                      </div>
-                      <p className="mt-1 text-xs text-accent-soft min-h-[16px] break-words">
-                        {voice.liveTranscript ||
-                          (voice.activeEngine === 'gemini_audio'
-                            ? 'Recording audio in English, Hindi, or Hinglish…'
-                            : 'Speak naturally - English, Hindi, or Hinglish')}
-                      </p>
-                    </>
-                  ) : voiceBusy ? (
-                    <>
-                      <p className="text-sm font-medium text-ink">
-                        {voice.stage === 'transcribing'
-                          ? 'Transcribing speech…'
-                          : 'Understanding your command…'}
-                      </p>
-                      {voice.liveTranscript && (
-                        <p className="mt-0.5 text-xs text-ink-muted truncate">
-                          “{voice.liveTranscript}”
-                        </p>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <p className="text-sm font-medium text-ink">Speak to Kova</p>
-                      <p className="mt-0.5 text-xs text-ink-muted">
-                        English, Hindi &amp; Hinglish · Auto-saves when clear
-                      </p>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {voice.error && (
-                <p className="mt-3 text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
-                  {voice.error}
-                </p>
-              )}
-
-              {clarification && (
-                <div className="mt-3 rounded-xl bg-[#8215F5]/12 border border-[#8215F5]/30 px-3 py-2.5 text-xs text-ink">
-                  <span className="font-semibold text-accent-soft">Quick check: </span>
-                  {clarification}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* Manual / Review Form */}
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           {/* Type selector */}
@@ -512,7 +411,7 @@ export function QuickAddSheet({
             ))}
           </div>
 
-          {/* Title input */}
+          {/* Title input with integrated Speak to Kova mic button at the right corner */}
           <div>
             <div className="relative">
               <input
@@ -521,42 +420,170 @@ export function QuickAddSheet({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder={
-                  itemType === 'idea'
-                    ? 'Capture an idea…'
-                    : itemType === 'note'
-                      ? 'Write a note title…'
-                      : itemType === 'reminder'
-                        ? 'What should I remind you about?'
-                        : 'What needs to be done?'
+                  voice.isListening
+                    ? 'Listening… speak in English, Hindi, or Hinglish'
+                    : itemType === 'idea'
+                      ? 'Capture an idea…'
+                      : itemType === 'note'
+                        ? 'Write a note title…'
+                        : itemType === 'reminder'
+                          ? 'What should I remind you about?'
+                          : 'What needs to be done?'
                 }
-                className="w-full h-12 pl-4 pr-11 rounded-xl bg-canvas border border-edge-strong text-[15px] text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                className={`w-full h-[52px] pl-4 rounded-xl bg-canvas border text-[15px] text-ink placeholder:text-ink-faint focus:outline-none transition-colors ${
+                  voice.isListening
+                    ? 'border-[#8215F5]/70'
+                    : 'border-edge-strong focus:border-[#8215F5]'
+                } ${
+                  editingItem
+                    ? 'pr-4'
+                    : title.trim().length > 4
+                      ? 'pr-[92px]'
+                      : 'pr-[54px]'
+                }`}
               />
-              {!editingItem && title.trim().length > 4 && (
-                <button
-                  type="button"
-                  disabled={voiceBusy}
-                  onClick={() => void runAiInterpretation(title.trim())}
-                  title="Parse with AI (extract date, category & recurrence)"
-                  aria-label="Parse natural language command with AI"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg bg-[#8215F5]/15 hover:bg-[#8215F5]/30 text-accent-soft flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  {aiBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
+
+              {!editingItem && (
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+                  {title.trim().length > 4 && (
+                    <button
+                      type="button"
+                      disabled={voiceBusy}
+                      onClick={() => void runAiInterpretation(title.trim())}
+                      title="Parse with AI (extract date, category & recurrence)"
+                      aria-label="Parse natural language command with AI"
+                      className="w-8 h-8 rounded-lg bg-[#8215F5]/15 hover:bg-[#8215F5]/30 text-accent-soft flex items-center justify-center transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {aiBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    disabled={voiceBusy}
+                    onClick={() => {
+                      if (voice.isListening) {
+                        voice.stopListening();
+                      } else {
+                        void voice.startListening();
+                      }
+                    }}
+                    title={
+                      voice.isListening
+                        ? 'Stop listening'
+                        : 'Speak to Kova (English, Hindi & Hinglish · Auto-saves when clear)'
+                    }
+                    aria-label={voice.isListening ? 'Stop listening' : 'Speak to Kova'}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-all duration-150 cursor-pointer ${
+                      voice.isListening
+                        ? 'bg-rose-500 hover:bg-rose-600 text-white shadow-[0_0_18px_rgba(244,63,94,0.45)]'
+                        : 'bg-[#8215F5] hover:bg-[#9333FA] text-white shadow-[0_4px_14px_rgba(130,21,245,0.4)]'
+                    } disabled:opacity-60`}
+                  >
+                    {voiceBusy ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : voice.isListening ? (
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    ) : (
+                      <Mic className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
               )}
             </div>
 
+            {/* Active Voice Status / Live Transcript / Clarification */}
+            {!editingItem && (voice.isListening || voiceBusy || voice.error || clarification) && (
+              <div className="mt-2.5 space-y-2">
+                {(voice.isListening || voiceBusy) && (
+                  <div className="rounded-xl bg-[#8215F5]/12 border border-[#8215F5]/35 px-3.5 py-2.5">
+                    {voice.isListening ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-ink">
+                            {voice.stage === 'requesting'
+                              ? 'Requesting microphone…'
+                              : 'Listening… tap stop when done'}
+                          </span>
+                          <div className="flex items-center gap-1 h-4" aria-hidden="true">
+                            {[0.5, 0.85, 1, 0.75, 0.55].map((weight, i) => {
+                              const dynamicH = Math.max(
+                                25,
+                                Math.min(100, (0.35 + voice.audioLevel * 0.9) * weight * 100),
+                              );
+                              return (
+                                <span
+                                  key={i}
+                                  className={`w-1 rounded-full bg-accent-soft transition-all duration-75 ${
+                                    voice.audioLevel < 0.05 ? 'animate-voice-bar' : ''
+                                  }`}
+                                  style={{
+                                    height: `${dynamicH}%`,
+                                    animationDelay: `${i * 0.12}s`,
+                                  }}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <p className="mt-1 text-xs text-accent-soft min-h-[16px] break-words">
+                          {voice.liveTranscript ||
+                            (voice.activeEngine === 'gemini_audio'
+                              ? 'Recording audio in English, Hindi, or Hinglish…'
+                              : 'Speak naturally - English, Hindi, or Hinglish')}
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="text-xs font-medium text-ink">
+                          {voice.stage === 'transcribing'
+                            ? 'Transcribing speech…'
+                            : 'Understanding your command…'}
+                        </p>
+                        {voice.liveTranscript && (
+                          <p className="mt-0.5 text-xs text-ink-muted truncate">
+                            “{voice.liveTranscript}”
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {voice.error && (
+                  <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
+                    {voice.error}
+                  </p>
+                )}
+
+                {clarification && (
+                  <div className="rounded-xl bg-[#8215F5]/12 border border-[#8215F5]/30 px-3 py-2.5 text-xs text-ink">
+                    <span className="font-semibold text-accent-soft">Quick check: </span>
+                    {clarification}
+                  </div>
+                )}
+              </div>
+            )}
+
             {!showDescription ? (
-              <button
-                type="button"
-                onClick={() => setShowDescription(true)}
-                className="mt-2 text-xs text-ink-muted hover:text-accent-soft transition-colors cursor-pointer"
-              >
-                + Add description or notes
-              </button>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowDescription(true)}
+                  className="text-xs text-ink-muted hover:text-accent-soft transition-colors cursor-pointer"
+                >
+                  + Add description or notes
+                </button>
+                {!editingItem && !voice.isListening && !voiceBusy && (
+                  <span className="text-[11px] text-ink-faint">
+                    Speak in EN, HI &amp; Hinglish
+                  </span>
+                )}
+              </div>
             ) : (
               <textarea
                 rows={3}

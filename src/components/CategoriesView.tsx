@@ -1,5 +1,5 @@
 import { ArrowLeft, Check, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { useModalBackHandler } from '../hooks/useModalBackHandler.ts';
 import { CATEGORY_COLOR_SWATCHES } from '../lib/helpers.ts';
 import type { Category, CategoryIconName, Item } from '../shared/types.ts';
@@ -57,9 +57,36 @@ export function CategoriesView({
 
   useModalBackHandler(modalOpen, 'category-modal', () => setModalOpen(false));
 
-  const selectedCategory = selectedCategoryId
-    ? categories.find((c) => c.id === selectedCategoryId) || null
-    : null;
+  const selectedCategory = useMemo(
+    () =>
+      selectedCategoryId ? categories.find((c) => c.id === selectedCategoryId) || null : null,
+    [categories, selectedCategoryId],
+  );
+
+  const categoryStats = useMemo(() => {
+    const map = new Map<string, { total: number; pending: number; ideas: number }>();
+    for (const item of items) {
+      let entry = map.get(item.categoryId);
+      if (!entry) {
+        entry = { total: 0, pending: 0, ideas: 0 };
+        map.set(item.categoryId, entry);
+      }
+      entry.total++;
+      if (item.status === 'pending') entry.pending++;
+      if (item.itemType === 'idea') entry.ideas++;
+    }
+    return map;
+  }, [items]);
+
+  const selectedCategoryItems = useMemo(() => {
+    if (!selectedCategory) return [];
+    return items
+      .filter((i) => i.categoryId === selectedCategory.id)
+      .sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+  }, [items, selectedCategory]);
 
   const openCreateModal = () => {
     setEditingCat(null);
@@ -118,12 +145,8 @@ export function CategoriesView({
 
   // Detail view for a selected category
   if (selectedCategory) {
-    const catItems = items
-      .filter((i) => i.categoryId === selectedCategory.id)
-      .sort((a, b) => {
-        if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      });
+    const catItems = selectedCategoryItems;
+    const catStats = categoryStats.get(selectedCategory.id);
 
     return (
       <div className="space-y-6">
@@ -173,8 +196,7 @@ export function CategoriesView({
               {selectedCategory.name}
             </h1>
             <p className="text-xs text-ink-muted tabular-nums">
-              {catItems.filter((i) => i.status === 'pending').length} active · {catItems.length}{' '}
-              total
+              {catStats?.pending ?? 0} active · {catItems.length} total
             </p>
           </div>
         </div>
@@ -347,9 +369,10 @@ export function CategoriesView({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {categories.map((cat) => {
-          const catItems = items.filter((i) => i.categoryId === cat.id);
-          const pendingCount = catItems.filter((i) => i.status === 'pending').length;
-          const ideasCount = catItems.filter((i) => i.itemType === 'idea').length;
+          const stats = categoryStats.get(cat.id);
+          const totalCount = stats?.total ?? 0;
+          const pendingCount = stats?.pending ?? 0;
+          const ideasCount = stats?.ideas ?? 0;
           const confirmingDelete = confirmDeleteId === cat.id;
 
           return (
@@ -372,7 +395,7 @@ export function CategoriesView({
                   <h2 className="text-[15px] font-semibold text-ink truncate">{cat.name}</h2>
                   <p className="mt-1 text-xs text-ink-muted tabular-nums">
                     {pendingCount} active
-                    {ideasCount > 0 ? ` · ${ideasCount} ideas` : ''} · {catItems.length} total
+                    {ideasCount > 0 ? ` · ${ideasCount} ideas` : ''} · {totalCount} total
                   </p>
                 </div>
               </button>

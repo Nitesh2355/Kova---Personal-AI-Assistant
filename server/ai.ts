@@ -1,5 +1,24 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type { Category, Item, VoiceInterpretationResult, VoiceLanguage } from '../src/shared/types.ts';
+import type {
+  ItemStatus,
+  ItemType,
+  VoiceInterpretationResult,
+  VoiceLanguage,
+} from '../src/shared/types.ts';
+
+export interface PromptCategory {
+  id: string;
+  name: string;
+}
+
+export interface PromptItem {
+  id: string;
+  title: string;
+  itemType: ItemType;
+  status: ItemStatus;
+  categoryId: string;
+  dueAt: string | null;
+}
 
 let cachedAi: GoogleGenAI | null = null;
 
@@ -105,8 +124,8 @@ function getLocalDateParts(nowIso: string, timezone: string): {
 
 export async function interpretNaturalCommand(params: {
   transcript: string;
-  categories: Category[];
-  recentItems: Item[];
+  categories: PromptCategory[];
+  recentItems: PromptItem[];
   timezone: string;
   voiceLanguage: VoiceLanguage;
   clientNowIso?: string;
@@ -115,11 +134,12 @@ export async function interpretNaturalCommand(params: {
   const nowIso = params.clientNowIso || new Date().toISOString();
   const { localFormatted, weekday, isoOffset } = getLocalDateParts(nowIso, params.timezone);
 
+  const categoryById = new Map(params.categories.map((c) => [c.id, c.name]));
   const categoryNames = params.categories.map((c) => c.name);
   const recentSummary = params.recentItems
     .slice(0, 35)
     .map((item) => {
-      const cat = params.categories.find((c) => c.id === item.categoryId)?.name ?? 'Inbox';
+      const cat = categoryById.get(item.categoryId) ?? 'Inbox';
       return `- id="${item.id}" | type=${item.itemType} | status=${item.status} | cat="${cat}" | title="${item.title}" | due=${item.dueAt ?? 'none'}`;
     })
     .join('\n');
@@ -230,7 +250,18 @@ CRITICAL RULES:
   });
 
   const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as Omit<VoiceInterpretationResult, 'transcript'>;
+  let parsed: Omit<VoiceInterpretationResult, 'transcript'>;
+  try {
+    parsed = JSON.parse(rawText) as Omit<VoiceInterpretationResult, 'transcript'>;
+  } catch {
+    return {
+      intent: 'clarify',
+      confidence: 'low',
+      detectedLanguage: 'en',
+      transcript: params.transcript,
+      clarificationQuestion: 'Could not clearly parse that command. Please confirm below.',
+    };
+  }
 
   // Normalize category name against existing categories or fall back to Inbox
   let matchedCategoryName = parsed.categoryName || 'Inbox';

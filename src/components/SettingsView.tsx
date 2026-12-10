@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Bell,
+  Camera,
   Check,
   Download,
   FolderKanban,
@@ -13,9 +14,10 @@ import {
   Palette,
   Send,
   Sun,
+  Trash2,
   User,
 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { useNotifications } from '../hooks/useNotifications.ts';
 import { useTheme, type ThemePreference } from '../hooks/useTheme.ts';
 import { COMMON_TIMEZONES } from '../lib/helpers.ts';
@@ -26,6 +28,7 @@ interface SettingsViewProps {
   profile: Profile;
   onUpdateProfile: (data: {
     displayName?: string;
+    avatarUrl?: string | null;
     timezone?: string;
     voiceLanguage?: VoiceLanguage;
     voiceCaptureMode?: VoiceCaptureMode;
@@ -49,6 +52,43 @@ const THEME_OPTIONS: Array<{
   { id: 'dark', label: 'Dark', description: 'Always dark', icon: Moon },
 ];
 
+async function compressAvatarImage(file: File): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read the selected image.'));
+      el.src = objectUrl;
+    });
+
+    const targetSize = 192;
+    const cropSize = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = Math.max(0, (img.naturalWidth - cropSize) / 2);
+    const sy = Math.max(0, (img.naturalHeight - cropSize) / 2);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Image processing is unavailable in this browser.');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, sx, sy, cropSize, cropSize, 0, 0, targetSize, targetSize);
+
+    const webp = canvas.toDataURL('image/webp', 0.84);
+    if (webp.startsWith('data:image/webp')) {
+      return webp;
+    }
+    return canvas.toDataURL('image/jpeg', 0.84);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function SettingsView({
   profile,
   onUpdateProfile,
@@ -59,7 +99,13 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [savingName, setSavingName] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setDisplayName(profile.displayName);
+  }, [profile.displayName]);
 
   const notifications = useNotifications();
   const { preference, resolvedTheme, systemTheme, setPreference } = useTheme();
@@ -73,6 +119,51 @@ export function SettingsView({
       onNotify('Profile updated');
     } finally {
       setSavingName(false);
+    }
+  };
+
+  const handleAvatarFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+      onNotify('Invalid file', 'Please choose an image file (PNG, JPG, or WebP).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      onNotify('Image too large', 'Please pick an image under 10 MB.');
+      return;
+    }
+
+    setSavingAvatar(true);
+    try {
+      const dataUrl = await compressAvatarImage(file);
+      await onUpdateProfile({ avatarUrl: dataUrl });
+      onNotify('Profile photo updated');
+    } catch (err) {
+      onNotify(
+        'Could not update photo',
+        err instanceof Error ? err.message : 'Please try another image.',
+      );
+    } finally {
+      setSavingAvatar(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (!profile.avatarUrl) return;
+    setSavingAvatar(true);
+    try {
+      await onUpdateProfile({ avatarUrl: null });
+      onNotify('Profile photo removed');
+    } catch (err) {
+      onNotify(
+        'Could not remove photo',
+        err instanceof Error ? err.message : 'Please try again.',
+      );
+    } finally {
+      setSavingAvatar(false);
     }
   };
 
@@ -184,6 +275,70 @@ export function SettingsView({
         <div className="flex items-center gap-2.5 text-sm font-semibold text-ink">
           <User className="w-4 h-4 text-accent-soft" />
           <h2>Profile</h2>
+        </div>
+
+        {/* Profile photo uploader */}
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            disabled={savingAvatar}
+            onClick={() => fileInputRef.current?.click()}
+            aria-label={profile.avatarUrl ? 'Change profile photo' : 'Add profile photo'}
+            className="relative w-16 h-16 rounded-full bg-canvas border border-edge-strong flex items-center justify-center shrink-0 group cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#8215F5]/60 disabled:opacity-60"
+          >
+            <span className="w-full h-full rounded-full overflow-hidden flex items-center justify-center">
+              {profile.avatarUrl ? (
+                <img
+                  src={profile.avatarUrl}
+                  alt={profile.displayName || 'Profile'}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <User className="w-7 h-7 text-ink-muted group-hover:text-ink transition-colors" />
+              )}
+            </span>
+            <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#8215F5] text-white border-2 border-surface flex items-center justify-center shadow-sm">
+              {savingAvatar ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Camera className="w-3 h-3" />
+              )}
+            </span>
+          </button>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            onChange={(e) => void handleAvatarFileChange(e)}
+            className="hidden"
+          />
+
+          <div className="min-w-0 space-y-1.5">
+            <p className="text-sm font-medium text-ink">Profile photo</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={savingAvatar}
+                onClick={() => fileInputRef.current?.click()}
+                className="h-9 px-3.5 rounded-xl bg-elevated hover:bg-elevated-hover border border-edge-strong text-xs font-medium text-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Camera className="w-3.5 h-3.5 text-accent-soft" />
+                {profile.avatarUrl ? 'Change photo' : 'Add photo'}
+              </button>
+              {profile.avatarUrl && (
+                <button
+                  type="button"
+                  disabled={savingAvatar}
+                  onClick={() => void handleRemoveAvatar()}
+                  className="h-9 px-3 rounded-xl bg-canvas hover:bg-rose-500/10 border border-edge text-xs font-medium text-ink-muted hover:text-rose-500 dark:hover:text-rose-400 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         <form onSubmit={handleSaveProfileName} className="flex flex-col sm:flex-row gap-2.5">

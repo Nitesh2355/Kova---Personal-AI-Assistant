@@ -10,7 +10,7 @@ import {
   Trash2,
   Pencil,
 } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   formatFriendlyDue,
   formatRecurrenceLabel,
@@ -30,7 +30,7 @@ interface ItemRowProps {
   compact?: boolean;
 }
 
-export function ItemRow({
+export const ItemRow = memo(function ItemRow({
   item,
   category,
   timezone,
@@ -301,4 +301,4 @@ export function ItemRow({
       </div>
     </div>
   );
-}
+});

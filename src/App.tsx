@@ -1,12 +1,11 @@
 import type { User } from '@supabase/supabase-js';
 import { Bell, CheckCircle2, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { AuthScreen } from './components/AuthScreen.tsx';
-import { BottomNav, type NavTab } from './components/BottomNav.tsx';
+import { BottomNav } from './components/BottomNav.tsx';
+import { DesktopSidebar } from './components/DesktopSidebar.tsx';
 import { HomeDashboard } from './components/HomeDashboard.tsx';
 import type { LibraryState } from './components/LibraryView.tsx';
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
-import { SchemaSetupScreen } from './components/SchemaSetupScreen.tsx';
 import { TopBar } from './components/TopBar.tsx';
 
 import { useNotifications } from './hooks/useNotifications.ts';
@@ -23,6 +22,7 @@ import {
   replaceKovaState,
   resetToHomeHistory,
 } from './lib/navigationHistory.ts';
+import type { NavTab } from './lib/navigationItems.ts';
 import { supabase } from './lib/supabase.ts';
 import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
 import type {
@@ -36,8 +36,16 @@ import type {
   WorkspaceBootstrap,
 } from './shared/types.ts';
 
-// Keep the initial dashboard bundle small; load secondary screens and the
-// voice/quick-add workflow only when the user opens them.
+// Keep the initial dashboard bundle small; load auth/setup, secondary screens,
+// and the voice/quick-add workflow only when needed.
+const AuthScreen = lazy(() =>
+  import('./components/AuthScreen.tsx').then((module) => ({ default: module.AuthScreen })),
+);
+const SchemaSetupScreen = lazy(() =>
+  import('./components/SchemaSetupScreen.tsx').then((module) => ({
+    default: module.SchemaSetupScreen,
+  })),
+);
 const LibraryView = lazy(() =>
   import('./components/LibraryView.tsx').then((module) => ({ default: module.LibraryView })),
 );
@@ -94,7 +102,13 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alertedReminderIdsRef = useRef<Set<string>>(new Set());
-  const notifications = useNotifications();
+  const loadedUserIdRef = useRef<string | null>(null);
+  const inFlightUserIdRef = useRef<string | null>(null);
+  const workspaceRef = useRef<WorkspaceBootstrap | null>(workspace);
+  workspaceRef.current = workspace;
+  const authUserRef = useRef<User | null>(authUser);
+  authUserRef.current = authUser;
+  const { showNotification } = useNotifications();
 
   const showToast = useCallback((title: string, subtitle?: string, isReminderAlert = false) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -102,6 +116,12 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => {
       setToast(null);
     }, isReminderAlert ? 7000 : 4200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   // Register PWA Service Worker cleanly via vite-plugin-pwa virtual module
@@ -117,23 +137,33 @@ export default function App() {
     }
   }, []);
 
-  const loadWorkspaceForUser = useCallback(async (user: User) => {
+  const loadWorkspaceForUser = useCallback(async (user: User, force = false) => {
+    if (!force && (loadedUserIdRef.current === user.id || inFlightUserIdRef.current === user.id)) {
+      return;
+    }
+    inFlightUserIdRef.current = user.id;
     setLoadError(null);
     setNeedsSchemaSetup(false);
     try {
       const ws = await supabaseRepo.bootstrapWorkspace(user);
+      loadedUserIdRef.current = user.id;
       setWorkspace(ws);
     } catch (err: unknown) {
+      loadedUserIdRef.current = null;
       if (err instanceof SchemaNotInitializedError) {
         setNeedsSchemaSetup(true);
         setWorkspace(null);
       } else {
         setLoadError(err instanceof Error ? err.message : 'Failed to load workspace from Supabase.');
       }
+    } finally {
+      if (inFlightUserIdRef.current === user.id) {
+        inFlightUserIdRef.current = null;
+      }
     }
   }, []);
 
-  // Listen to Supabase Auth session state
+  // Listen to Supabase Auth session state (deduplicated against INITIAL_SESSION)
   useEffect(() => {
     let active = true;
 
@@ -151,12 +181,17 @@ export default function App() {
         if (active) setBootLoading(false);
       });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       const user = session?.user ?? null;
       setAuthUser(user);
+      if (event === 'INITIAL_SESSION' || event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
+        return;
+      }
       if (user) {
         void loadWorkspaceForUser(user);
       } else {
+        loadedUserIdRef.current = null;
+        inFlightUserIdRef.current = null;
         setWorkspace(null);
         setNeedsSchemaSetup(false);
         setLoadError(null);
@@ -169,19 +204,18 @@ export default function App() {
     };
   }, [loadWorkspaceForUser]);
 
-  const refreshWorkspace = useCallback(async () => {
-    if (!authUser) return;
-    await loadWorkspaceForUser(authUser);
-  }, [authUser, loadWorkspaceForUser]);
-
-  // Scheduled reminder watcher against Supabase reminders table (triggers notifications & advances recurring reminders)
+  // Scheduled reminder watcher (stable 30s interval; updates local state directly without full workspace refetch)
+  const signedInUserId = authUser?.id ?? null;
   useEffect(() => {
-    if (!workspace || !authUser) return;
-    const checkDue = async () => {
-      const now = Date.now();
-      let needsReload = false;
+    if (!signedInUserId) return;
 
-      for (const item of workspace.items) {
+    const checkDue = async () => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      const now = Date.now();
+      const deliveredUpdates = new Map<string, { itemId: string; advancedTo: string | null }>();
+
+      for (const item of ws.items) {
         if (item.status !== 'pending' || !item.reminders?.length) continue;
         for (const rem of item.reminders) {
           if (rem.completed || rem.deliveryStatus === 'delivered') continue;
@@ -194,15 +228,17 @@ export default function App() {
             !alertedReminderIdsRef.current.has(`${rem.id}:${rem.scheduledAt}`)
           ) {
             alertedReminderIdsRef.current.add(`${rem.id}:${rem.scheduledAt}`);
-            const catName =
-              workspace.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
+            const catName = ws.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
             showToast(`Reminder: ${item.title}`, catName, true);
-            if (workspace.profile.notificationsEnabled) {
-              void notifications.showNotification(item.title, catName, rem.id);
+            if (ws.profile.notificationsEnabled) {
+              void showNotification(item.title, catName, rem.id);
             }
             try {
-              await supabaseRepo.markReminderDeliveredAndAdvance(authUser.id, rem);
-              needsReload = true;
+              const { advancedTo } = await supabaseRepo.markReminderDeliveredAndAdvance(
+                signedInUserId,
+                rem,
+              );
+              deliveredUpdates.set(rem.id, { itemId: item.id, advancedTo });
             } catch {
               // ignore transient reminder update error
             }
@@ -210,8 +246,51 @@ export default function App() {
         }
       }
 
-      if (needsReload) {
-        await refreshWorkspace();
+      if (deliveredUpdates.size > 0) {
+        const deliveredAt = new Date().toISOString();
+        setWorkspace((prev) => {
+          if (!prev) return prev;
+          const applyReminderPatch = (r: (typeof prev.reminders)[number]) => {
+            const upd = deliveredUpdates.get(r.id);
+            if (!upd) return r;
+            if (upd.advancedTo) {
+              return {
+                ...r,
+                scheduledAt: upd.advancedTo,
+                deliveryStatus: 'scheduled' as const,
+                snoozedUntil: null,
+                lastDeliveredAt: deliveredAt,
+              };
+            }
+            return {
+              ...r,
+              deliveryStatus: 'delivered' as const,
+              lastDeliveredAt: deliveredAt,
+            };
+          };
+
+          const advancedItemDue = new Map<string, string>();
+          for (const upd of deliveredUpdates.values()) {
+            if (upd.advancedTo) advancedItemDue.set(upd.itemId, upd.advancedTo);
+          }
+
+          return {
+            ...prev,
+            reminders: prev.reminders.map(applyReminderPatch),
+            items: prev.items.map((it) => {
+              const nextDue = advancedItemDue.get(it.id);
+              const nextRems = it.reminders?.map(applyReminderPatch);
+              if (!nextDue && !it.reminders?.some((r) => deliveredUpdates.has(r.id))) {
+                return it;
+              }
+              return {
+                ...it,
+                dueAt: nextDue ?? it.dueAt,
+                reminders: nextRems,
+              };
+            }),
+          };
+        });
       }
     };
 
@@ -219,7 +298,7 @@ export default function App() {
       void checkDue();
     }, 30_000);
     return () => clearInterval(interval);
-  }, [workspace, authUser, notifications, refreshWorkspace, showToast]);
+  }, [signedInUserId, showNotification, showToast]);
 
   // Initialize History API root state when workspace is ready & handle browser/Android Back button
   const isWorkspaceReady = Boolean(workspace);
@@ -424,29 +503,36 @@ export default function App() {
     }
   };
 
-  const handleToggleComplete = async (item: Item) => {
-    if (!workspace || !authUser) return;
-    const nextStatus = item.status === 'completed' ? 'pending' : 'completed';
-    const updated = await supabaseRepo.updateItem(authUser.id, item, workspace.categories, {
-      status: nextStatus,
-    });
-    setWorkspace((prev) =>
-      prev
-        ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
-        : prev,
-    );
-    if (nextStatus === 'completed') {
-      const recurringAdvanced = updated.status === 'pending' && updated.dueAt !== item.dueAt;
-      showToast(
-        recurringAdvanced ? 'Completed & scheduled next ✓' : 'Completed ✓',
-        updated.title,
+  const handleToggleComplete = useCallback(
+    async (item: Item) => {
+      const ws = workspaceRef.current;
+      const user = authUserRef.current;
+      if (!ws || !user) return;
+      const nextStatus = item.status === 'completed' ? 'pending' : 'completed';
+      const updated = await supabaseRepo.updateItem(user.id, item, ws.categories, {
+        status: nextStatus,
+      });
+      setWorkspace((prev) =>
+        prev
+          ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+          : prev,
       );
-    }
-  };
+      if (nextStatus === 'completed') {
+        const recurringAdvanced = updated.status === 'pending' && updated.dueAt !== item.dueAt;
+        showToast(
+          recurringAdvanced ? 'Completed & scheduled next ✓' : 'Completed ✓',
+          updated.title,
+        );
+      }
+    },
+    [showToast],
+  );
 
-  const handleToggleFavourite = async (item: Item) => {
-    if (!workspace || !authUser) return;
-    const updated = await supabaseRepo.updateItem(authUser.id, item, workspace.categories, {
+  const handleToggleFavourite = useCallback(async (item: Item) => {
+    const ws = workspaceRef.current;
+    const user = authUserRef.current;
+    if (!ws || !user) return;
+    const updated = await supabaseRepo.updateItem(user.id, item, ws.categories, {
       isFavourite: !item.isFavourite,
     });
     setWorkspace((prev) =>
@@ -454,60 +540,131 @@ export default function App() {
         ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
         : prev,
     );
-  };
+  }, []);
 
-  const handleDeleteItem = async (item: Item) => {
-    if (!authUser) return;
-    await supabaseRepo.deleteItem(authUser.id, item.id);
-    setWorkspace((prev) =>
-      prev ? { ...prev, items: prev.items.filter((i) => i.id !== item.id) } : prev,
+  const handleDeleteItem = useCallback(
+    async (item: Item) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      await supabaseRepo.deleteItem(user.id, item.id);
+      setWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.filter((i) => i.id !== item.id),
+              reminders: prev.reminders.filter((r) => r.itemId !== item.id),
+            }
+          : prev,
+      );
+      showToast('Deleted', item.title);
+    },
+    [showToast],
+  );
+
+  const handleSnooze = useCallback(
+    async (reminderId: string, option: '15m' | '1h' | 'tomorrow') => {
+      const ws = workspaceRef.current;
+      const user = authUserRef.current;
+      if (!ws || !user) return;
+      const rem = ws.items.flatMap((i) => i.reminders || []).find((r) => r.id === reminderId);
+      if (!rem) return;
+
+      let targetDate = new Date(Date.now() + 15 * 60_000);
+      if (option === '1h') {
+        targetDate = new Date(Date.now() + 60 * 60_000);
+      } else if (option === 'tomorrow') {
+        targetDate = new Date();
+        targetDate.setDate(targetDate.getDate() + 1);
+        targetDate.setHours(9, 0, 0, 0);
+      }
+
+      const snoozeIso = targetDate.toISOString();
+      const updatedRem = await supabaseRepo.snoozeReminder(user.id, rem, snoozeIso);
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          reminders: prev.reminders.map((r) => (r.id === updatedRem.id ? updatedRem : r)),
+          items: prev.items.map((item) => {
+            if (item.id !== rem.itemId) return item;
+            const nextReminders = (item.reminders || [])
+              .map((r) => (r.id === updatedRem.id ? updatedRem : r))
+              .sort(
+                (a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime(),
+              );
+            return {
+              ...item,
+              dueAt: snoozeIso,
+              hasExplicitTime: true,
+              reminders: nextReminders,
+            };
+          }),
+        };
+      });
+      showToast(
+        'Reminder snoozed',
+        option === '15m' ? 'In 15 minutes' : option === '1h' ? 'In 1 hour' : 'Tomorrow · 9:00 AM',
+      );
+    },
+    [showToast],
+  );
+
+  const handleAddExtraReminder = useCallback(
+    async (itemId: string, scheduledAt: string) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      const createdRem = await supabaseRepo.addReminder(user.id, itemId, scheduledAt);
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const nextItems = prev.items.map((item) => {
+          if (item.id !== itemId) return item;
+          const nextReminders = [...(item.reminders || []), createdRem].sort(
+            (a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime(),
+          );
+          return { ...item, reminders: nextReminders };
+        });
+        return {
+          ...prev,
+          reminders: [...prev.reminders, createdRem].sort(
+            (a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime(),
+          ),
+          items: nextItems,
+        };
+      });
+      setEditingItem((prev) => {
+        if (!prev || prev.id !== itemId) return prev;
+        const nextReminders = [...(prev.reminders || []), createdRem].sort(
+          (a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime(),
+        );
+        return { ...prev, reminders: nextReminders };
+      });
+      showToast('Additional reminder added');
+    },
+    [showToast],
+  );
+
+  const handleDeleteReminder = useCallback(async (reminderId: string) => {
+    const user = authUserRef.current;
+    if (!user) return;
+    await supabaseRepo.deleteReminder(user.id, reminderId);
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        reminders: prev.reminders.filter((r) => r.id !== reminderId),
+        items: prev.items.map((item) =>
+          item.reminders?.some((r) => r.id === reminderId)
+            ? { ...item, reminders: item.reminders.filter((r) => r.id !== reminderId) }
+            : item,
+        ),
+      };
+    });
+    setEditingItem((prev) =>
+      prev && prev.reminders?.some((r) => r.id === reminderId)
+        ? { ...prev, reminders: prev.reminders.filter((r) => r.id !== reminderId) }
+        : prev,
     );
-    showToast('Deleted', item.title);
-  };
-
-  const handleSnooze = async (reminderId: string, option: '15m' | '1h' | 'tomorrow') => {
-    if (!workspace || !authUser) return;
-    const rem = workspace.items
-      .flatMap((i) => i.reminders || [])
-      .find((r) => r.id === reminderId);
-    if (!rem) return;
-
-    let targetDate = new Date(Date.now() + 15 * 60_000);
-    if (option === '1h') {
-      targetDate = new Date(Date.now() + 60 * 60_000);
-    } else if (option === 'tomorrow') {
-      targetDate = new Date();
-      targetDate.setDate(targetDate.getDate() + 1);
-      targetDate.setHours(9, 0, 0, 0);
-    }
-
-    await supabaseRepo.snoozeReminder(authUser.id, rem, targetDate.toISOString());
-    await refreshWorkspace();
-    showToast(
-      'Reminder snoozed',
-      option === '15m' ? 'In 15 minutes' : option === '1h' ? 'In 1 hour' : 'Tomorrow · 9:00 AM',
-    );
-  };
-
-  const handleAddExtraReminder = async (itemId: string, scheduledAt: string) => {
-    if (!authUser) return;
-    await supabaseRepo.addReminder(authUser.id, itemId, scheduledAt);
-    const fresh = await supabaseRepo.bootstrapWorkspace(authUser);
-    setWorkspace(fresh);
-    const updated = fresh.items.find((i) => i.id === itemId);
-    if (updated) setEditingItem(updated);
-    showToast('Additional reminder added');
-  };
-
-  const handleDeleteReminder = async (reminderId: string) => {
-    if (!authUser) return;
-    await supabaseRepo.deleteReminder(authUser.id, reminderId);
-    const fresh = await supabaseRepo.bootstrapWorkspace(authUser);
-    setWorkspace(fresh);
-    if (editingItem) {
-      setEditingItem(fresh.items.find((i) => i.id === editingItem.id) || null);
-    }
-  };
+  }, []);
 
   // AI Voice & Natural Language Execution
   const handleVoiceInterpretation = async (
@@ -746,6 +903,7 @@ export default function App() {
 
   const handleUpdateProfile = async (data: {
     displayName?: string;
+    avatarUrl?: string | null;
     timezone?: string;
     voiceLanguage?: VoiceLanguage;
     voiceCaptureMode?: VoiceCaptureMode;
@@ -759,6 +917,8 @@ export default function App() {
 
   const handleSignOut = async () => {
     await supabase.auth.signOut();
+    loadedUserIdRef.current = null;
+    inFlightUserIdRef.current = null;
     setWorkspace(null);
     setAuthUser(null);
     setActiveTab('home');
@@ -767,28 +927,40 @@ export default function App() {
     resetToHomeHistory();
   };
 
-  if (bootLoading) {
-    return (
-      <div className="min-h-screen bg-canvas flex items-center justify-center">
-        <div className="space-y-3 text-center">
-          <div className="w-10 h-10 rounded-2xl bg-surface border border-edge-strong mx-auto animate-pulse" />
-          <p className="text-xs text-ink-muted">Loading Kova…</p>
-        </div>
+  const screenFallback = (
+    <div className="min-h-screen bg-canvas flex items-center justify-center">
+      <div className="space-y-3 text-center">
+        <img
+          src="/kova-logo.png"
+          alt="Kova"
+          className="w-11 h-11 rounded-2xl object-cover border border-edge-strong mx-auto animate-pulse"
+        />
+        <p className="text-xs text-ink-muted">Loading Kova…</p>
       </div>
-    );
+    </div>
+  );
+
+  if (bootLoading) {
+    return screenFallback;
   }
 
   if (!authUser) {
-    return <AuthScreen />;
+    return (
+      <Suspense fallback={screenFallback}>
+        <AuthScreen />
+      </Suspense>
+    );
   }
 
   if (needsSchemaSetup) {
     return (
-      <SchemaSetupScreen
-        email={authUser.email || 'Account'}
-        onRetry={() => loadWorkspaceForUser(authUser)}
-        onSignOut={handleSignOut}
-      />
+      <Suspense fallback={screenFallback}>
+        <SchemaSetupScreen
+          email={authUser.email || 'Account'}
+          onRetry={() => loadWorkspaceForUser(authUser, true)}
+          onSignOut={handleSignOut}
+        />
+      </Suspense>
     );
   }
 
@@ -801,7 +973,7 @@ export default function App() {
           <div className="flex gap-2 justify-center">
             <button
               type="button"
-              onClick={() => void loadWorkspaceForUser(authUser)}
+              onClick={() => void loadWorkspaceForUser(authUser, true)}
               className="h-10 px-4 rounded-xl bg-[#8215F5] text-white text-xs font-medium cursor-pointer"
             >
               Retry
@@ -830,9 +1002,22 @@ export default function App() {
   const tz = workspace.profile.timezone || 'Asia/Kolkata';
 
   return (
-    <div className="min-h-screen bg-canvas text-ink flex flex-col">
+    <div className="min-h-screen bg-canvas text-ink flex flex-col lg:pl-60">
+      <DesktopSidebar
+        activeTab={activeTab}
+        displayName={workspace.profile.displayName}
+        email={workspace.profile.email}
+        avatarUrl={workspace.profile.avatarUrl}
+        onSelectTab={(tab) => navigateToTab(tab)}
+        onOpenSettings={() => navigateToTab('settings')}
+        onOpenQuickAdd={() => openQuickAdd()}
+        onGoHome={() => navigateToTab('home')}
+      />
+
       <TopBar
         activeTab={activeTab}
+        avatarUrl={workspace.profile.avatarUrl}
+        displayName={workspace.profile.displayName}
         onGoHome={() => navigateToTab('home')}
         onOpenVoice={() => openQuickAdd({ voice: true })}
         onOpenSettings={() => navigateToTab('settings')}
@@ -840,7 +1025,7 @@ export default function App() {
 
       <OfflineIndicator />
 
-      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-32">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 pt-6 lg:pt-8 pb-32 lg:pb-12">
         <Suspense fallback={<div className="min-h-[35vh] flex items-center justify-center text-xs text-ink-muted">Loading…</div>}>
         {activeTab === 'home' && (
           <HomeDashboard
@@ -957,7 +1142,7 @@ export default function App() {
           key={toast.id}
           role="status"
           aria-live="polite"
-          className="fixed bottom-24 md:bottom-24 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-sm rounded-2xl bg-surface border border-edge-strong shadow-2xl px-4 py-3 flex items-center gap-3"
+          className="fixed bottom-24 lg:bottom-6 left-1/2 lg:left-[calc(50%+120px)] -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-sm rounded-2xl bg-surface border border-edge-strong shadow-2xl px-4 py-3 flex items-center gap-3"
         >
           {toast.isReminderAlert ? (
             <Bell className="w-4 h-4 text-accent-soft shrink-0" />

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  hasSupportedVoiceProvider,
   resolveVoiceProvider,
   type VoiceSpeechProvider,
   type VoiceStage,
@@ -26,15 +27,20 @@ export function useVoiceAssistant({
   const [activeProviderId, setActiveProviderId] = useState<string | null>(null);
 
   const activeProviderRef = useRef<VoiceSpeechProvider | null>(null);
+  const stageRef = useRef<VoiceStage>('idle');
+  stageRef.current = stage;
+  const sessionSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const onTranscriptRef = useRef(onTranscriptReady);
   onTranscriptRef.current = onTranscriptReady;
 
-  const resolvedPreview = resolveVoiceProvider(captureMode);
-  const isVoiceSupported = Boolean(resolvedPreview);
+  const isVoiceSupported = useMemo(() => hasSupportedVoiceProvider(captureMode), [captureMode]);
 
   const cancelListening = useCallback(() => {
+    sessionSeqRef.current++;
     activeProviderRef.current?.cancel();
     activeProviderRef.current = null;
+    if (!mountedRef.current) return;
     setStage('idle');
     setLiveTranscript('');
     setAudioLevel(0);
@@ -46,14 +52,17 @@ export function useVoiceAssistant({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      sessionSeqRef.current++;
       activeProviderRef.current?.cancel();
       activeProviderRef.current = null;
     };
   }, []);
 
   const startListening = useCallback(async () => {
-    if (stage !== 'idle') {
+    if (stageRef.current !== 'idle') {
       stopListening();
       return;
     }
@@ -66,6 +75,10 @@ export function useVoiceAssistant({
       return;
     }
 
+    const sessionId = ++sessionSeqRef.current;
+    let finalHandled = false;
+    const isCurrent = () => mountedRef.current && sessionSeqRef.current === sessionId;
+
     setError(null);
     setLiveTranscript('');
     activeProviderRef.current = provider;
@@ -74,6 +87,7 @@ export function useVoiceAssistant({
     await provider.start(
       {
         onStageChange: (nextStage) => {
+          if (!isCurrent()) return;
           setStage(nextStage);
           if (nextStage === 'idle') {
             activeProviderRef.current = null;
@@ -81,32 +95,39 @@ export function useVoiceAssistant({
           }
         },
         onInterimTranscript: (text) => {
+          if (!isCurrent()) return;
           setLiveTranscript(text);
         },
         onAudioLevel: (lvl) => {
+          if (!isCurrent()) return;
           setAudioLevel(lvl);
         },
         onError: (msg) => {
+          if (!isCurrent()) return;
           setError(msg);
           setStage('idle');
           activeProviderRef.current = null;
           setActiveProviderId(null);
         },
         onFinalTranscript: async (finalText) => {
+          if (!isCurrent() || finalHandled) return;
+          finalHandled = true;
           setLiveTranscript(finalText);
           setStage('interpreting');
           try {
             await onTranscriptRef.current(finalText);
           } finally {
-            setStage('idle');
-            activeProviderRef.current = null;
-            setActiveProviderId(null);
+            if (isCurrent()) {
+              setStage('idle');
+              activeProviderRef.current = null;
+              setActiveProviderId(null);
+            }
           }
         },
       },
       { language },
     );
-  }, [captureMode, language, stage, stopListening]);
+  }, [captureMode, language, stopListening]);
 
   return {
     stage,

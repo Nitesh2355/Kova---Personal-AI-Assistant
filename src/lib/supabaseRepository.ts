@@ -92,11 +92,52 @@ interface ReminderRow {
   updated_at: string;
 }
 
-function mapProfile(row: ProfileRow): Profile {
+function sanitizeAvatarUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 200_000) return null;
+  if (
+    /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed) ||
+    trimmed.startsWith('https://')
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
+function avatarStorageKey(userId: string): string {
+  return `kova.avatar.${userId}`;
+}
+
+function getCachedAvatar(userId: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return sanitizeAvatarUrl(window.localStorage.getItem(avatarStorageKey(userId)));
+  } catch {
+    return null;
+  }
+}
+
+function setCachedAvatar(userId: string, avatarUrl: string | null): void {
+  if (typeof window === 'undefined') return;
+  const safe = sanitizeAvatarUrl(avatarUrl);
+  try {
+    if (safe) {
+      window.localStorage.setItem(avatarStorageKey(userId), safe);
+    } else {
+      window.localStorage.removeItem(avatarStorageKey(userId));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function mapProfile(row: ProfileRow, avatarUrl?: string | null): Profile {
   return {
     id: row.id,
     email: row.email,
     displayName: row.display_name,
+    avatarUrl: avatarUrl !== undefined ? avatarUrl : getCachedAvatar(row.id),
     timezone: row.timezone || 'Asia/Kolkata',
     voiceLanguage: row.voice_language || 'auto',
     voiceCaptureMode: row.voice_capture_mode || 'auto',
@@ -208,21 +249,35 @@ export function computeNextOccurrence(
 
 export const supabaseRepo = {
   async bootstrapWorkspace(user: User): Promise<WorkspaceBootstrap> {
-    // 1. Ensure profile exists
-    const { data: existingProfile, error: profileErr } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', user.id)
-      .maybeSingle();
+    // Fetch profile, categories, items, and reminders in parallel (1 network round-trip)
+    const [profileRes, catRes, itemsRes, remindersRes] = await Promise.all([
+      supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
+      supabase
+        .from('categories')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true }),
+      supabase
+        .from('items')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('reminders')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('scheduled_at', { ascending: true }),
+    ]);
 
-    if (profileErr) {
-      if (isMissingTableError(profileErr)) {
-        throw new SchemaNotInitializedError();
+    for (const res of [profileRes, catRes, itemsRes, remindersRes]) {
+      if (res.error) {
+        if (isMissingTableError(res.error)) throw new SchemaNotInitializedError();
+        throw new Error(res.error.message || 'Failed to load workspace.');
       }
-      throw new Error(profileErr.message || 'Failed to load profile.');
     }
 
-    let profileRow = existingProfile as ProfileRow | null;
+    let profileRow = profileRes.data as ProfileRow | null;
     if (!profileRow) {
       const metaName =
         (user.user_metadata?.full_name as string | undefined) ||
@@ -254,21 +309,7 @@ export const supabaseRepo = {
       profileRow = inserted as ProfileRow;
     }
 
-    // 2. Fetch or seed default categories
-    const { data: catData, error: catErr } = await supabase
-      .from('categories')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('sort_order', { ascending: true })
-      .order('name', { ascending: true });
-
-    if (catErr) {
-      if (isMissingTableError(catErr)) throw new SchemaNotInitializedError();
-      throw new Error(catErr.message || 'Failed to load categories.');
-    }
-
-    let categories = (catData as CategoryRow[]).map(mapCategory);
-
+    let categories = ((catRes.data as CategoryRow[]) || []).map(mapCategory);
     if (categories.length === 0) {
       const seedRows = DEFAULT_CATEGORIES.map((def, idx) => ({
         user_id: user.id,
@@ -292,30 +333,7 @@ export const supabaseRepo = {
     const inbox =
       categories.find((c) => c.isSystemInbox || c.name.toLowerCase() === 'inbox') || categories[0];
 
-    // 3. Fetch items and reminders in parallel
-    const [itemsRes, remindersRes] = await Promise.all([
-      supabase
-        .from('items')
-        .select('*')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('reminders')
-        .select('*')
-        .eq('user_id', user.id)
-        .order('scheduled_at', { ascending: true }),
-    ]);
-
-    if (itemsRes.error) {
-      if (isMissingTableError(itemsRes.error)) throw new SchemaNotInitializedError();
-      throw new Error(itemsRes.error.message);
-    }
-    if (remindersRes.error) {
-      if (isMissingTableError(remindersRes.error)) throw new SchemaNotInitializedError();
-      throw new Error(remindersRes.error.message);
-    }
-
-    const reminders = (remindersRes.data as ReminderRow[]).map(mapReminder);
+    const reminders = ((remindersRes.data as ReminderRow[]) || []).map(mapReminder);
     const remindersByItem = new Map<string, Reminder[]>();
     for (const r of reminders) {
       const list = remindersByItem.get(r.itemId) ?? [];
@@ -323,12 +341,19 @@ export const supabaseRepo = {
       remindersByItem.set(r.itemId, list);
     }
 
-    const items = (itemsRes.data as ItemRow[]).map((row) =>
+    const items = ((itemsRes.data as ItemRow[]) || []).map((row) =>
       mapItem(row, remindersByItem.get(row.id) ?? [], inbox?.id || ''),
     );
 
+    const rawMetaAvatar =
+      user.user_metadata && 'avatar_url' in user.user_metadata
+        ? user.user_metadata.avatar_url
+        : user.user_metadata?.picture ?? getCachedAvatar(user.id);
+    const safeAvatar = sanitizeAvatarUrl(rawMetaAvatar);
+    setCachedAvatar(user.id, safeAvatar);
+
     return {
-      profile: mapProfile(profileRow),
+      profile: mapProfile(profileRow, safeAvatar),
       categories,
       items,
       reminders,
@@ -339,6 +364,7 @@ export const supabaseRepo = {
     userId: string,
     patch: {
       displayName?: string;
+      avatarUrl?: string | null;
       timezone?: string;
       voiceLanguage?: VoiceLanguage;
       voiceCaptureMode?: VoiceCaptureMode;
@@ -346,6 +372,18 @@ export const supabaseRepo = {
       notificationsEnabled?: boolean;
     },
   ): Promise<Profile> {
+    let sanitizedAvatar: string | null | undefined;
+    if (patch.avatarUrl !== undefined) {
+      sanitizedAvatar = sanitizeAvatarUrl(patch.avatarUrl);
+      setCachedAvatar(userId, sanitizedAvatar);
+      const { error: authErr } = await supabase.auth.updateUser({
+        data: { avatar_url: sanitizedAvatar },
+      });
+      if (authErr) {
+        throw new Error(authErr.message || 'Could not save profile photo.');
+      }
+    }
+
     const dbPatch: Record<string, unknown> = {};
     if (patch.displayName !== undefined) dbPatch.display_name = patch.displayName;
     if (patch.timezone !== undefined) dbPatch.timezone = patch.timezone;
@@ -356,6 +394,16 @@ export const supabaseRepo = {
       dbPatch.notifications_enabled = patch.notificationsEnabled;
     }
 
+    if (Object.keys(dbPatch).length === 0) {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', userId)
+        .single();
+      if (error) throw new Error(error.message || 'Could not load updated profile.');
+      return mapProfile(data as ProfileRow, sanitizedAvatar);
+    }
+
     const { data, error } = await supabase
       .from('profiles')
       .update(dbPatch)
@@ -364,7 +412,7 @@ export const supabaseRepo = {
       .single();
 
     if (error) throw new Error(error.message || 'Could not update settings.');
-    return mapProfile(data as ProfileRow);
+    return mapProfile(data as ProfileRow, sanitizedAvatar);
   },
 
   async createCategory(
@@ -707,6 +755,11 @@ export const supabaseRepo = {
         .eq('user_id', userId);
     }
 
+    const remindersChanged =
+      patch.status !== undefined ||
+      patch.dueAt !== undefined ||
+      (patch.recurrence !== undefined && Boolean(existingPrimaryRem));
+
     const { data: updatedRow, error } = await supabase
       .from('items')
       .update(dbPatch)
@@ -717,20 +770,20 @@ export const supabaseRepo = {
 
     if (error) throw new Error(error.message || 'Failed to update item.');
 
-    const { data: remData } = await supabase
-      .from('reminders')
-      .select('*')
-      .eq('item_id', item.id)
-      .eq('user_id', userId);
+    let nextReminders = item.reminders ? [...item.reminders] : [];
+    if (remindersChanged) {
+      const { data: remData } = await supabase
+        .from('reminders')
+        .select('*')
+        .eq('item_id', item.id)
+        .eq('user_id', userId);
+      nextReminders = ((remData as ReminderRow[]) || []).map(mapReminder);
+    }
 
     const inbox =
       categories.find((c) => c.isSystemInbox || c.name.toLowerCase() === 'inbox') || categories[0];
 
-    return mapItem(
-      updatedRow as ItemRow,
-      ((remData as ReminderRow[]) || []).map(mapReminder),
-      inbox?.id || '',
-    );
+    return mapItem(updatedRow as ItemRow, nextReminders, inbox?.id || '');
   },
 
   async deleteItem(userId: string, itemId: string): Promise<void> {

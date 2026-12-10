@@ -1,4 +1,11 @@
 import { aiApi } from '../api.ts';
+import {
+  blobToBase64,
+  pickSupportedAudioMimeType,
+  startAudioLevelMeter,
+  stopMediaStream,
+  type AudioLevelMeterHandle,
+} from './audioUtils.ts';
 import type {
   VoiceProviderCallbacks,
   VoiceProviderStartOptions,
@@ -35,6 +42,10 @@ interface SpeechRecognitionInstance extends EventTarget {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
 
+export function hasBrowserSpeechSupport(): boolean {
+  return Boolean(getSpeechRecognitionCtor());
+}
+
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as {
@@ -42,19 +53,6 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
     webkitSpeechRecognition?: SpeechRecognitionCtor;
   };
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Failed to encode audio backup.'));
-    reader.readAsDataURL(blob);
-  });
 }
 
 export class BrowserSpeechProvider implements VoiceSpeechProvider {
@@ -66,8 +64,7 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
   private recognition: SpeechRecognitionInstance | null = null;
   private mediaRecorder: MediaRecorder | null = null;
   private mediaStream: MediaStream | null = null;
-  private audioCtx: AudioContext | null = null;
-  private rafId: number | null = null;
+  private meter: AudioLevelMeterHandle | null = null;
   private backupChunks: Blob[] = [];
   private cancelled = false;
 
@@ -76,48 +73,18 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
   }
 
   isSupported(): boolean {
-    return Boolean(getSpeechRecognitionCtor());
+    return hasBrowserSpeechSupport();
   }
 
   private cleanupHardware(onAudioLevel?: (level: number) => void): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    if (this.meter) {
+      this.meter.stop();
+      this.meter = null;
+    } else {
+      onAudioLevel?.(0);
     }
-    if (this.audioCtx) {
-      void this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach((t) => t.stop());
-      this.mediaStream = null;
-    }
-    onAudioLevel?.(0);
-  }
-
-  private startMeter(stream: MediaStream, onAudioLevel: (level: number) => void): void {
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      this.audioCtx = ctx;
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 128;
-      source.connect(analyser);
-      const buffer = new Uint8Array(analyser.frequencyBinCount);
-      const tick = () => {
-        analyser.getByteFrequencyData(buffer);
-        let sum = 0;
-        for (let i = 0; i < buffer.length; i++) sum += buffer[i];
-        onAudioLevel(Math.min(1, (sum / buffer.length / 255) * 2.4));
-        this.rafId = requestAnimationFrame(tick);
-      };
-      tick();
-    } catch {
-      // ignore visual meter failure
-    }
+    stopMediaStream(this.mediaStream);
+    this.mediaStream = null;
   }
 
   async start(
@@ -142,15 +109,17 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
     if (hasMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (this.cancelled) {
+          stopMediaStream(stream);
+          return;
+        }
         this.mediaStream = stream;
-        this.startMeter(stream, callbacks.onAudioLevel);
+        this.meter = startAudioLevelMeter(stream, callbacks.onAudioLevel);
         if (this.enableGeminiFallback) {
-          const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-            ? 'audio/webm;codecs=opus'
-            : MediaRecorder.isTypeSupported('audio/webm')
-              ? 'audio/webm'
-              : '';
-          const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+          const mime = pickSupportedAudioMimeType();
+          const rec = mime
+            ? new MediaRecorder(stream, { mimeType: mime })
+            : new MediaRecorder(stream);
           this.mediaRecorder = rec;
           rec.ondataavailable = (ev) => {
             if (ev.data && ev.data.size > 0) this.backupChunks.push(ev.data);
@@ -167,6 +136,11 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
           return;
         }
       }
+    }
+
+    if (this.cancelled) {
+      this.cleanupHardware(callbacks.onAudioLevel);
+      return;
     }
 
     const recognition = new Ctor();
@@ -237,6 +211,8 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
       this.backupChunks = [];
       this.cleanupHardware(callbacks.onAudioLevel);
 
+      if (this.cancelled) return;
+
       const spoken = (finalStr || latestFull).trim();
       if (spoken && !speechErrored) {
         callbacks.onFinalTranscript(spoken);
@@ -247,16 +223,19 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
         callbacks.onStageChange('transcribing');
         try {
           const base64 = await blobToBase64(backupBlob);
+          if (this.cancelled) return;
           const { transcript } = await aiApi.transcribeAudio(
             base64,
             backupBlob.type || 'audio/webm',
             options.language,
           );
+          if (this.cancelled) return;
           if (transcript.trim()) {
             callbacks.onFinalTranscript(transcript.trim());
             return;
           }
         } catch (err: unknown) {
+          if (this.cancelled) return;
           callbacks.onStageChange('idle');
           callbacks.onError(
             err instanceof Error ? err.message : 'Transcription failed. Try typing below.',
@@ -265,6 +244,7 @@ export class BrowserSpeechProvider implements VoiceSpeechProvider {
         }
       }
 
+      if (this.cancelled) return;
       callbacks.onStageChange('idle');
       callbacks.onError('No speech detected. Tap the microphone and speak clearly.');
     };

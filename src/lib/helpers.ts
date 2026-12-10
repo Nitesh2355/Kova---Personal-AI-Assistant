@@ -1,8 +1,26 @@
 import type { Category, Item, RecurrenceType } from '../shared/types.ts';
 
+const formatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getFormatter(
+  key: string,
+  locale: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  let fmt = formatterCache.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, options);
+    if (formatterCache.size > 64) {
+      formatterCache.clear();
+    }
+    formatterCache.set(key, fmt);
+  }
+  return fmt;
+}
+
 export function getGreeting(timezone: string): string {
   try {
-    const hourStr = new Intl.DateTimeFormat('en-US', {
+    const hourStr = getFormatter(`hour:${timezone}`, 'en-US', {
       timeZone: timezone,
       hour: 'numeric',
       hour12: false,
@@ -22,7 +40,7 @@ export function getGreeting(timezone: string): string {
 
 export function formatCurrentDate(timezone: string): string {
   try {
-    return new Intl.DateTimeFormat('en-US', {
+    return getFormatter(`fullDate:${timezone}`, 'en-US', {
       timeZone: timezone,
       weekday: 'long',
       month: 'long',
@@ -39,7 +57,7 @@ export function formatCurrentDate(timezone: string): string {
 
 function getYmdInTimezone(date: Date, timezone: string): string {
   try {
-    return new Intl.DateTimeFormat('en-CA', {
+    return getFormatter(`ymd:${timezone}`, 'en-CA', {
       timeZone: timezone,
       year: 'numeric',
       month: '2-digit',
@@ -55,14 +73,6 @@ export function isDateToday(iso: string | null, timezone: string): boolean {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return false;
   return getYmdInTimezone(d, timezone) === getYmdInTimezone(new Date(), timezone);
-}
-
-export function isDateTomorrow(iso: string | null, timezone: string): boolean {
-  if (!iso) return false;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return false;
-  const tomorrow = new Date(Date.now() + 86_400_000);
-  return getYmdInTimezone(d, timezone) === getYmdInTimezone(tomorrow, timezone);
 }
 
 export function isItemOverdue(item: Item, timezone: string): boolean {
@@ -92,42 +102,50 @@ export function formatFriendlyDue(
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
 
-  const timeStr = hasExplicitTime
-    ? new Intl.DateTimeFormat('en-US', {
+  let timeStr = '';
+  if (hasExplicitTime) {
+    try {
+      timeStr = getFormatter(`time:${timezone}`, 'en-US', {
         timeZone: timezone,
         hour: 'numeric',
         minute: '2-digit',
         hour12: true,
-      }).format(date)
-    : '';
+      }).format(date);
+    } catch {
+      timeStr = date.toLocaleTimeString('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      });
+    }
+  }
 
-  if (isDateToday(iso, timezone)) {
+  const now = new Date();
+  const dueYmd = getYmdInTimezone(date, timezone);
+  if (dueYmd === getYmdInTimezone(now, timezone)) {
     return timeStr ? `Today · ${timeStr}` : 'Today';
   }
-  if (isDateTomorrow(iso, timezone)) {
+  if (dueYmd === getYmdInTimezone(new Date(now.getTime() + 86_400_000), timezone)) {
     return timeStr ? `Tomorrow · ${timeStr}` : 'Tomorrow';
   }
 
-  const dayStr = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-  }).format(date);
+  let dayStr = '';
+  try {
+    dayStr = getFormatter(`day:${timezone}`, 'en-US', {
+      timeZone: timezone,
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+    }).format(date);
+  } catch {
+    dayStr = date.toLocaleDateString('en-US', {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+    });
+  }
 
   return timeStr ? `${dayStr} · ${timeStr}` : dayStr;
-}
-
-export function formatTimeOnly(iso: string | null, timezone: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  }).format(d);
 }
 
 export function formatRecurrenceLabel(

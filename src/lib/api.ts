@@ -60,8 +60,15 @@ export const aiApi = {
       transcript: params.transcript,
       timezone: params.timezone,
       voiceLanguage: params.voiceLanguage,
-      categories: params.categories,
-      recentItems: params.recentItems.slice(0, 35),
+      categories: params.categories.slice(0, 50).map((c) => ({ id: c.id, name: c.name })),
+      recentItems: params.recentItems.slice(0, 35).map((item) => ({
+        id: item.id,
+        title: item.title,
+        itemType: item.itemType,
+        status: item.status,
+        categoryId: item.categoryId,
+        dueAt: item.dueAt,
+      })),
       clientNowIso: new Date().toISOString(),
     });
   },

@@ -1,4 +1,4 @@
-import type { NavTab } from '../components/BottomNav.tsx';
+import type { NavTab } from './navigationItems.ts';
 
 export type KovaModalId = 'quick-add' | 'category-modal' | 'ios-install';
 

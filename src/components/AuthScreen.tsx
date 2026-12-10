@@ -4,7 +4,6 @@ import {
   Loader2,
   Lock,
   Mail,
-  Mic,
   Moon,
   RefreshCw,
   Sun,
@@ -161,9 +160,11 @@ export function AuthScreen() {
       <div className="w-full max-w-[400px]">
         {/* Brand mark */}
         <div className="text-center mb-8">
-          <div className="w-12 h-12 rounded-2xl bg-surface border border-edge-strong mx-auto flex items-center justify-center mb-4">
-            <Mic className="w-5 h-5 text-accent-soft" />
-          </div>
+          <img
+            src="/kova-logo.png"
+            alt="Kova logo"
+            className="w-14 h-14 rounded-2xl object-cover border border-edge-strong mx-auto mb-4 shadow-md"
+          />
           <h1 className="font-display text-2xl font-semibold tracking-tight text-ink">Kova</h1>
           <p className="mt-1.5 text-sm text-ink-muted">Open. Capture. Save. Done.</p>
         </div>

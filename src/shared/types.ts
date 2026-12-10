@@ -27,6 +27,7 @@ export interface Profile {
   id: string;
   email: string;
   displayName: string;
+  avatarUrl?: string | null;
   timezone: string;
   voiceLanguage: VoiceLanguage;
   voiceCaptureMode: VoiceCaptureMode;

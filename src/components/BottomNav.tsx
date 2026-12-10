@@ -1,29 +1,22 @@
-import { FolderKanban, Home, ListChecks, Plus, Star } from 'lucide-react';
-
-export type NavTab = 'home' | 'library' | 'categories' | 'favourites' | 'settings';
+import { Plus } from 'lucide-react';
+import {
+  PRIMARY_NAV_ITEMS,
+  type NavItemConfig,
+  type NavTab,
+  type PrimaryNavTab,
+} from '../lib/navigationItems.ts';
 
 interface BottomNavProps {
   activeTab: NavTab;
-  onSelectTab: (tab: Exclude<NavTab, 'settings'>) => void;
+  onSelectTab: (tab: PrimaryNavTab) => void;
   onOpenQuickAdd: () => void;
 }
 
 export function BottomNav({ activeTab, onSelectTab, onOpenQuickAdd }: BottomNavProps) {
-  const leftItems: Array<{ id: Exclude<NavTab, 'settings'>; label: string; icon: typeof Home }> = [
-    { id: 'home', label: 'Home', icon: Home },
-    { id: 'library', label: 'Tasks', icon: ListChecks },
-  ];
+  const leftItems = PRIMARY_NAV_ITEMS.slice(0, 2);
+  const rightItems = PRIMARY_NAV_ITEMS.slice(2, 4);
 
-  const rightItems: Array<{ id: Exclude<NavTab, 'settings'>; label: string; icon: typeof Home }> = [
-    { id: 'categories', label: 'Categories', icon: FolderKanban },
-    { id: 'favourites', label: 'Favourites', icon: Star },
-  ];
-
-  const renderTabButton = (item: {
-    id: Exclude<NavTab, 'settings'>;
-    label: string;
-    icon: typeof Home;
-  }) => {
+  const renderTabButton = (item: NavItemConfig) => {
     const Icon = item.icon;
     const isActive = activeTab === item.id;
     return (

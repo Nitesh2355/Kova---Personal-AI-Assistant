@@ -1,5 +1,5 @@
 import { ArrowRight, Lightbulb, Loader2, Mic, Plus, Sparkles } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
   formatCurrentDate,
   getGreeting,
@@ -49,40 +49,78 @@ export function HomeDashboard({
   const tz = profile.timezone || 'Asia/Kolkata';
   const greeting = getGreeting(tz);
   const currentDate = formatCurrentDate(tz);
-  const categoryMap = new Map(categories.map((c) => [c.id, c]));
 
-  const pendingActionItems = items.filter(
-    (i) => i.status === 'pending' && (i.itemType === 'task' || i.itemType === 'reminder'),
+  const categoryMap = useMemo(
+    () => new Map(categories.map((c) => [c.id, c])),
+    [categories],
   );
 
-  const overdueItems = pendingActionItems
-    .filter((i) => isItemOverdue(i, tz))
-    .sort((a, b) => new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime());
+  const {
+    pendingActionCount,
+    overdueItems,
+    todayItems,
+    upcomingItems,
+    undatedPending,
+    recentIdeas,
+    categoryPendingCounts,
+  } = useMemo(() => {
+    const counts = new Map<string, number>();
+    const overdue: Item[] = [];
+    const today: Item[] = [];
+    const upcoming: Item[] = [];
+    const undated: Item[] = [];
+    const ideas: Item[] = [];
+    let pendingActions = 0;
 
-  const todayItems = pendingActionItems
-    .filter((i) => !isItemOverdue(i, tz) && isDateToday(i.dueAt, tz))
-    .sort((a, b) => new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime());
+    for (const item of items) {
+      if (item.status === 'pending') {
+        counts.set(item.categoryId, (counts.get(item.categoryId) ?? 0) + 1);
+        if (item.itemType === 'task' || item.itemType === 'reminder') {
+          pendingActions++;
+          if (!item.dueAt) {
+            undated.push(item);
+          } else if (isItemOverdue(item, tz)) {
+            overdue.push(item);
+          } else if (isDateToday(item.dueAt, tz)) {
+            today.push(item);
+          } else if (isItemUpcoming(item, tz)) {
+            upcoming.push(item);
+          }
+        }
+      }
+      if (item.itemType === 'idea') {
+        ideas.push(item);
+      }
+    }
 
-  const upcomingItems = pendingActionItems
-    .filter((i) => isItemUpcoming(i, tz))
-    .sort((a, b) => new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime())
-    .slice(0, 8);
+    const byDueAsc = (a: Item, b: Item) =>
+      new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime();
+    const byCreatedDesc = (a: Item, b: Item) =>
+      new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
 
-  const undatedPending = pendingActionItems
-    .filter((i) => !i.dueAt)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .slice(0, 5);
+    overdue.sort(byDueAsc);
+    today.sort(byDueAsc);
+    upcoming.sort(byDueAsc);
+    undated.sort(byCreatedDesc);
+    ideas.sort(byCreatedDesc);
 
-  const recentIdeas = items
-    .filter((i) => i.itemType === 'idea')
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .slice(0, 4);
+    return {
+      pendingActionCount: pendingActions,
+      overdueItems: overdue,
+      todayItems: today,
+      upcomingItems: upcoming.slice(0, 8),
+      undatedPending: undated.slice(0, 5),
+      recentIdeas: ideas.slice(0, 4),
+      categoryPendingCounts: counts,
+    };
+  }, [items, tz]);
 
-  const suggestedCatId = suggestCategoryId(quickText, categories);
-  const suggestedCat = suggestedCatId ? categoryMap.get(suggestedCatId) : null;
+  const suggestedCat = useMemo(() => {
+    const id = suggestCategoryId(quickText, categories);
+    return id ? categoryMap.get(id) ?? null : null;
+  }, [quickText, categories, categoryMap]);
 
-  const handleQuickSubmit = async (e: FormEvent, useAi = false) => {
-    e.preventDefault();
+  const submitQuickCapture = async (useAi: boolean) => {
     const cleaned = quickText.trim();
     if (!cleaned || capturing) return;
     setCapturing(true);
@@ -92,6 +130,11 @@ export function HomeDashboard({
     } finally {
       setCapturing(false);
     }
+  };
+
+  const handleQuickSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitQuickCapture(false);
   };
 
   const firstName =
@@ -115,7 +158,7 @@ export function HomeDashboard({
           {/* Clean unboxed overview counters (tabular numerals, zero pill clutter) */}
           <div className="flex items-center gap-4 text-xs sm:text-sm text-ink-muted tabular-nums">
             <span>
-              <strong className="text-ink font-semibold">{pendingActionItems.length}</strong>{' '}
+              <strong className="text-ink font-semibold">{pendingActionCount}</strong>{' '}
               pending
             </span>
             <span aria-hidden="true" className="text-edge-strong">
@@ -141,7 +184,7 @@ export function HomeDashboard({
         </div>
 
         {/* QUICK CAPTURE Bar */}
-        <form onSubmit={(e) => void handleQuickSubmit(e, false)} className="relative">
+        <form onSubmit={handleQuickSubmit} className="relative">
           <div className="flex items-center gap-2 rounded-2xl bg-surface border border-edge-strong focus-within:border-[#8215F5]/70 px-3 py-2 transition-colors">
             <button
               type="button"
@@ -166,7 +209,7 @@ export function HomeDashboard({
                 <button
                   type="button"
                   disabled={capturing}
-                  onClick={(e) => void handleQuickSubmit(e as unknown as FormEvent, true)}
+                  onClick={() => void submitQuickCapture(true)}
                   title="Interpret natural language with AI"
                   className="h-9 px-3 rounded-xl bg-[#8215F5]/15 hover:bg-[#8215F5]/25 text-accent-soft text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
                 >
@@ -401,9 +444,7 @@ export function HomeDashboard({
             </h2>
             <div className="grid grid-cols-2 gap-2.5">
               {categories.map((cat) => {
-                const count = items.filter(
-                  (i) => i.categoryId === cat.id && i.status === 'pending',
-                ).length;
+                const count = categoryPendingCounts.get(cat.id) ?? 0;
                 return (
                   <button
                     key={cat.id}

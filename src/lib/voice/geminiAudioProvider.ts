@@ -1,21 +1,24 @@
 import { aiApi } from '../api.ts';
+import {
+  blobToBase64,
+  pickSupportedAudioMimeType,
+  startAudioLevelMeter,
+  stopMediaStream,
+  type AudioLevelMeterHandle,
+} from './audioUtils.ts';
 import type {
   VoiceProviderCallbacks,
   VoiceProviderStartOptions,
   VoiceSpeechProvider,
 } from './types.ts';
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Failed to encode audio recording.'));
-    reader.readAsDataURL(blob);
-  });
+export function hasGeminiAudioSupport(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof MediaRecorder !== 'undefined'
+  );
 }
 
 export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
@@ -25,60 +28,23 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
 
   private mediaRecorder: MediaRecorder | null = null;
   private mediaStream: MediaStream | null = null;
-  private audioCtx: AudioContext | null = null;
-  private rafId: number | null = null;
+  private meter: AudioLevelMeterHandle | null = null;
   private chunks: Blob[] = [];
   private cancelled = false;
 
   isSupported(): boolean {
-    return (
-      typeof window !== 'undefined' &&
-      typeof navigator !== 'undefined' &&
-      Boolean(navigator.mediaDevices?.getUserMedia) &&
-      typeof MediaRecorder !== 'undefined'
-    );
+    return hasGeminiAudioSupport();
   }
 
   private cleanupHardware(onAudioLevel?: (level: number) => void): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    if (this.meter) {
+      this.meter.stop();
+      this.meter = null;
+    } else {
+      onAudioLevel?.(0);
     }
-    if (this.audioCtx) {
-      void this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach((t) => t.stop());
-      this.mediaStream = null;
-    }
-    onAudioLevel?.(0);
-  }
-
-  private startMeter(stream: MediaStream, onAudioLevel: (level: number) => void): void {
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      this.audioCtx = ctx;
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 128;
-      source.connect(analyser);
-      const buffer = new Uint8Array(analyser.frequencyBinCount);
-
-      const tick = () => {
-        analyser.getByteFrequencyData(buffer);
-        let sum = 0;
-        for (let i = 0; i < buffer.length; i++) sum += buffer[i];
-        onAudioLevel(Math.min(1, (sum / buffer.length / 255) * 2.4));
-        this.rafId = requestAnimationFrame(tick);
-      };
-      tick();
-    } catch {
-      // Meter is visual enhancement only
-    }
+    stopMediaStream(this.mediaStream);
+    this.mediaStream = null;
   }
 
   async start(
@@ -98,17 +64,14 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (this.cancelled) {
+        stopMediaStream(stream);
+        return;
+      }
       this.mediaStream = stream;
-      this.startMeter(stream, callbacks.onAudioLevel);
+      this.meter = startAudioLevelMeter(stream, callbacks.onAudioLevel);
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-          ? 'audio/webm'
-          : MediaRecorder.isTypeSupported('audio/mp4')
-            ? 'audio/mp4'
-            : '';
-
+      const mimeType = pickSupportedAudioMimeType();
       const recorder = mimeType
         ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
@@ -137,7 +100,9 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
         callbacks.onStageChange('transcribing');
         try {
           const base64 = await blobToBase64(blob);
+          if (this.cancelled) return;
           const { transcript } = await aiApi.transcribeAudio(base64, actualMime, options.language);
+          if (this.cancelled) return;
           if (!transcript.trim()) {
             callbacks.onStageChange('idle');
             callbacks.onError('Could not catch any words. Try speaking again or type below.');
@@ -145,6 +110,7 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
           }
           callbacks.onFinalTranscript(transcript.trim());
         } catch (err: unknown) {
+          if (this.cancelled) return;
           callbacks.onStageChange('idle');
           callbacks.onError(
             err instanceof Error
