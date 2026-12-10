@@ -42,7 +42,13 @@
     --text-faint: #636378;
     --scrollbar-thumb: rgba(255, 255, 255, 0.14);
     --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
-    --nav-shadow: rgba(0, 0, 0, 0.45);
+    --nav-shadow: rgba(0, 0, 0, 0.52);
+    --dock-glass-bg: rgba(17, 17, 22, 0.76);
+    --dock-glass-fallback: rgba(17, 17, 22, 0.94);
+    --dock-border: rgba(255, 255, 255, 0.09);
+    --dock-highlight: rgba(255, 255, 255, 0.16);
+    --dock-sheen-top: rgba(255, 255, 255, 0.055);
+    --dock-ambient-purple: rgba(130, 21, 245, 0.14);
   }
 
   :root.light {
@@ -65,7 +71,13 @@
     --text-faint: #8e8ea6;
     --scrollbar-thumb: rgba(17, 17, 26, 0.16);
     --scrollbar-thumb-hover: rgba(17, 17, 26, 0.28);
-    --nav-shadow: rgba(17, 17, 26, 0.12);
+    --nav-shadow: rgba(17, 17, 26, 0.14);
+    --dock-glass-bg: rgba(255, 255, 255, 0.78);
+    --dock-glass-fallback: rgba(255, 255, 255, 0.95);
+    --dock-border: rgba(17, 17, 26, 0.1);
+    --dock-highlight: rgba(255, 255, 255, 0.85);
+    --dock-sheen-top: rgba(255, 255, 255, 0.35);
+    --dock-ambient-purple: rgba(130, 21, 245, 0.08);
   }
 
   html,
@@ -100,6 +112,21 @@
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Mobile bottom navigation frosted-glass surface with backdrop-filter fallback */
+.kova-glass-dock {
+  background-color: var(--dock-glass-fallback);
+  -webkit-clip-path: url(#kova-dock-clip);
+  clip-path: url(#kova-dock-clip);
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .kova-glass-dock {
+    background-color: var(--dock-glass-bg);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    backdrop-filter: blur(22px) saturate(165%);
+  }
 }
 
 /* Adaptive sleek scrollbar */
