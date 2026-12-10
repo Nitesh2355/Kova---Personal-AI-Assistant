@@ -52,7 +52,7 @@ export function BottomNav({ activeTab, onSelectTab, onOpenQuickAdd }: BottomNavP
   return (
     <nav
       aria-label="Primary navigation"
-      className="fixed bottom-0 left-0 right-0 z-40 pointer-events-none pb-safe md:bottom-4"
+      className="fixed bottom-0 left-0 right-0 z-40 pointer-events-none pb-safe md:bottom-4 lg:hidden"
     >
       <div className="relative mx-auto w-full max-w-[460px] md:px-4 pointer-events-auto">
         {/* Elevated central floating + button */}
