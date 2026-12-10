@@ -1,5 +1,6 @@
 import { Download, Share, WifiOff, X } from 'lucide-react';
 import { useState } from 'react';
+import { useModalBackHandler } from '../hooks/useModalBackHandler.ts';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall.ts';
 
 interface PWAInstallButtonProps {
@@ -9,6 +10,8 @@ interface PWAInstallButtonProps {
 export function PWAInstallButton({ compact = false }: PWAInstallButtonProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  useModalBackHandler(showIOSGuide, 'ios-install', () => setShowIOSGuide(false));
 
   if (isInstalled) return null;
 

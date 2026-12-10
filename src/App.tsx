@@ -13,6 +13,16 @@ import { useNotifications } from './hooks/useNotifications.ts';
 import { useTheme } from './hooks/useTheme.ts';
 import { aiApi } from './lib/api.ts';
 import { formatFriendlyDue, suggestCategoryId } from './lib/helpers.ts';
+import {
+  getCurrentKovaState,
+  initKovaRootHistory,
+  isKovaState,
+  popModalHistoryIfActive,
+  pushKovaState,
+  pushModalHistory,
+  replaceKovaState,
+  resetToHomeHistory,
+} from './lib/navigationHistory.ts';
 import { supabase } from './lib/supabase.ts';
 import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
 import type {
@@ -211,6 +221,131 @@ export default function App() {
     return () => clearInterval(interval);
   }, [workspace, authUser, notifications, refreshWorkspace, showToast]);
 
+  // Initialize History API root state when workspace is ready & handle browser/Android Back button
+  const isWorkspaceReady = Boolean(workspace);
+  useEffect(() => {
+    if (!isWorkspaceReady) return;
+    initKovaRootHistory();
+
+    const handlePopState = (event: PopStateEvent) => {
+      if (!isKovaState(event.state)) return;
+      const next = event.state;
+
+      if (next.modal !== 'quick-add') {
+        setQuickAddOpen(false);
+        setEditingItem(null);
+        setQuickAddVoiceStart(false);
+      }
+      setActiveTab(next.tab);
+      setSelectedCategoryId(next.categoryId);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [isWorkspaceReady]);
+
+  const navigateToTab = useCallback(
+    (tab: NavTab, opts?: { replaceIfModal?: boolean }) => {
+      if (tab === 'home') {
+        setQuickAddOpen(false);
+        setEditingItem(null);
+        setQuickAddVoiceStart(false);
+        setActiveTab('home');
+        setSelectedCategoryId(null);
+        resetToHomeHistory();
+        return;
+      }
+
+      if (tab === 'categories' && activeTab === 'categories' && selectedCategoryId !== null) {
+        setSelectedCategoryId(null);
+        const current = getCurrentKovaState();
+        if (current?.categoryId !== null && (current?.depth ?? 0) > 0) {
+          window.history.back();
+        } else {
+          replaceKovaState({ tab: 'categories', categoryId: null, modal: null });
+        }
+        return;
+      }
+
+      if (tab === activeTab && selectedCategoryId === null && !quickAddOpen) {
+        return;
+      }
+
+      setActiveTab(tab);
+      setSelectedCategoryId(null);
+
+      if (opts?.replaceIfModal && getCurrentKovaState()?.modal === 'quick-add') {
+        replaceKovaState({ tab, categoryId: null, modal: null });
+      } else {
+        pushKovaState({ tab, categoryId: null, modal: null });
+      }
+    },
+    [activeTab, selectedCategoryId, quickAddOpen],
+  );
+
+  const handleSelectCategory = useCallback(
+    (categoryId: string | null) => {
+      if (categoryId === null) {
+        if (selectedCategoryId === null) return;
+        setSelectedCategoryId(null);
+        const current = getCurrentKovaState();
+        if (current?.categoryId !== null && (current?.depth ?? 0) > 0) {
+          window.history.back();
+        } else {
+          replaceKovaState({ tab: 'categories', categoryId: null, modal: null });
+        }
+        return;
+      }
+
+      if (activeTab === 'categories' && selectedCategoryId === categoryId) {
+        return;
+      }
+
+      // If jumping directly to a category from another tab (e.g. Home -> Areas),
+      // push the Categories overview beneath it so pressing Back returns to Categories first.
+      if (activeTab !== 'categories') {
+        pushKovaState({ tab: 'categories', categoryId: null, modal: null });
+      }
+      pushKovaState({ tab: 'categories', categoryId, modal: null });
+      setActiveTab('categories');
+      setSelectedCategoryId(categoryId);
+    },
+    [activeTab, selectedCategoryId],
+  );
+
+  const openQuickAdd = useCallback(
+    (opts?: { voice?: boolean; categoryId?: string | null; itemType?: ItemType }) => {
+      setEditingItem(null);
+      setQuickAddVoiceStart(Boolean(opts?.voice));
+      setQuickAddDefaults({
+        categoryId: opts?.categoryId ?? null,
+        itemType: opts?.itemType ?? 'task',
+      });
+      setQuickAddOpen(true);
+      if (getCurrentKovaState()?.modal !== 'quick-add') {
+        pushModalHistory('quick-add');
+      }
+    },
+    [],
+  );
+
+  const openEditItem = useCallback((item: Item) => {
+    setEditingItem(item);
+    setQuickAddVoiceStart(false);
+    setQuickAddDefaults({});
+    setQuickAddOpen(true);
+    if (getCurrentKovaState()?.modal !== 'quick-add') {
+      pushModalHistory('quick-add');
+    }
+  }, []);
+
+  const closeQuickAdd = useCallback(() => {
+    setQuickAddOpen(false);
+    setEditingItem(null);
+    setQuickAddVoiceStart(false);
+    popModalHistoryIfActive('quick-add');
+  }, []);
+
   // Fast keyboard shortcuts (N for Quick Add, V for Voice)
   useEffect(() => {
     if (!workspace) return;
@@ -229,42 +364,15 @@ export default function App() {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'n' || e.key === 'N') {
         e.preventDefault();
-        setEditingItem(null);
-        setQuickAddVoiceStart(false);
-        setQuickAddDefaults({});
-        setQuickAddOpen(true);
+        openQuickAdd({ voice: false });
       } else if (e.key === 'v' || e.key === 'V') {
         e.preventDefault();
-        setEditingItem(null);
-        setQuickAddVoiceStart(true);
-        setQuickAddDefaults({});
-        setQuickAddOpen(true);
+        openQuickAdd({ voice: true });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [workspace, quickAddOpen]);
-
-  const openQuickAdd = (opts?: {
-    voice?: boolean;
-    categoryId?: string | null;
-    itemType?: ItemType;
-  }) => {
-    setEditingItem(null);
-    setQuickAddVoiceStart(Boolean(opts?.voice));
-    setQuickAddDefaults({
-      categoryId: opts?.categoryId ?? null,
-      itemType: opts?.itemType ?? 'task',
-    });
-    setQuickAddOpen(true);
-  };
-
-  const openEditItem = (item: Item) => {
-    setEditingItem(item);
-    setQuickAddVoiceStart(false);
-    setQuickAddDefaults({});
-    setQuickAddOpen(true);
-  };
+  }, [workspace, quickAddOpen, openQuickAdd]);
 
   // CRUD handlers backed directly by Supabase
   const handleSaveManual = async (payload: {
@@ -431,7 +539,7 @@ export default function App() {
         sort: 'newest',
         voiceBanner: `Voice search: “${result.transcript}”`,
       });
-      setActiveTab('library');
+      navigateToTab('library', { replaceIfModal: true });
       showToast('Showing matching items', result.assistantReply || result.transcript);
       return { handled: true };
     }
@@ -655,6 +763,8 @@ export default function App() {
     setAuthUser(null);
     setActiveTab('home');
     setSelectedCategoryId(null);
+    setQuickAddOpen(false);
+    resetToHomeHistory();
   };
 
   if (bootLoading) {
@@ -723,22 +833,14 @@ export default function App() {
     <div className="min-h-screen bg-canvas text-ink flex flex-col">
       <TopBar
         activeTab={activeTab}
-        onGoHome={() => {
-          setActiveTab('home');
-          setSelectedCategoryId(null);
-        }}
+        onGoHome={() => navigateToTab('home')}
         onOpenVoice={() => openQuickAdd({ voice: true })}
-        onOpenSettings={() => setActiveTab('settings')}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          if (tab !== 'categories') setSelectedCategoryId(null);
-        }}
-        onOpenQuickAdd={() => openQuickAdd()}
+        onOpenSettings={() => navigateToTab('settings')}
       />
 
       <OfflineIndicator />
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 lg:pt-8 pb-28 lg:pb-10">
+      <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-32">
         <Suspense fallback={<div className="min-h-[35vh] flex items-center justify-center text-xs text-ink-muted">Loading…</div>}>
         {activeTab === 'home' && (
           <HomeDashboard
@@ -748,16 +850,13 @@ export default function App() {
             onQuickTextCapture={handleHomeQuickCapture}
             onOpenVoice={() => openQuickAdd({ voice: true })}
             onOpenQuickAdd={(opts) => openQuickAdd(opts)}
-            onOpenCategory={(catId) => {
-              setSelectedCategoryId(catId);
-              setActiveTab('categories');
-            }}
+            onOpenCategory={(catId) => handleSelectCategory(catId)}
             onToggleComplete={handleToggleComplete}
             onToggleFavourite={handleToggleFavourite}
             onEditItem={openEditItem}
             onDeleteItem={handleDeleteItem}
             onSnooze={handleSnooze}
-            onOpenLibrary={() => setActiveTab('library')}
+            onOpenLibrary={() => navigateToTab('library')}
           />
         )}
 
@@ -783,7 +882,7 @@ export default function App() {
             items={workspace.items}
             timezone={tz}
             selectedCategoryId={selectedCategoryId}
-            onSelectCategory={setSelectedCategoryId}
+            onSelectCategory={handleSelectCategory}
             onCreateCategory={handleCreateCategory}
             onUpdateCategory={handleUpdateCategory}
             onDeleteCategory={handleDeleteCategory}
@@ -813,10 +912,7 @@ export default function App() {
           <SettingsView
             profile={workspace.profile}
             onUpdateProfile={handleUpdateProfile}
-            onOpenCategories={() => {
-              setSelectedCategoryId(null);
-              setActiveTab('categories');
-            }}
+            onOpenCategories={() => navigateToTab('categories')}
             onExportData={() => {
               supabaseRepo.downloadWorkspaceExport(workspace);
               showToast('Export downloaded', 'Your JSON backup is ready.');
@@ -830,10 +926,7 @@ export default function App() {
 
       <BottomNav
         activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          if (tab !== 'categories') setSelectedCategoryId(null);
-        }}
+        onSelectTab={(tab) => navigateToTab(tab)}
         onOpenQuickAdd={() => openQuickAdd()}
       />
 
@@ -848,11 +941,7 @@ export default function App() {
         categories={workspace.categories}
         items={workspace.items}
         profile={workspace.profile}
-        onClose={() => {
-          setQuickAddOpen(false);
-          setEditingItem(null);
-          setQuickAddVoiceStart(false);
-        }}
+        onClose={closeQuickAdd}
         onSaveManual={handleSaveManual}
         onVoiceInterpretation={handleVoiceInterpretation}
         onAddExtraReminder={handleAddExtraReminder}

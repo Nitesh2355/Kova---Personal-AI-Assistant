@@ -1,5 +1,6 @@
 import { ArrowLeft, Check, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
+import { useModalBackHandler } from '../hooks/useModalBackHandler.ts';
 import { CATEGORY_COLOR_SWATCHES } from '../lib/helpers.ts';
 import type { Category, CategoryIconName, Item } from '../shared/types.ts';
 import { CATEGORY_ICON_OPTIONS, CategoryIcon } from './CategoryIcon.tsx';
@@ -53,6 +54,8 @@ export function CategoriesView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useModalBackHandler(modalOpen, 'category-modal', () => setModalOpen(false));
 
   const selectedCategory = selectedCategoryId
     ? categories.find((c) => c.id === selectedCategoryId) || null
