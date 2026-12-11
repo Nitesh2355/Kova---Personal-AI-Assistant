@@ -1,6 +1,6 @@
 import type { NavTab } from './navigationItems.ts';
 
-export type KovaModalId = 'quick-add' | 'category-modal' | 'ios-install';
+export type KovaModalId = 'quick-add' | 'category-modal' | 'ios-install' | 'ai-assistant';
 
 export interface KovaHistoryState {
   __kova: true;

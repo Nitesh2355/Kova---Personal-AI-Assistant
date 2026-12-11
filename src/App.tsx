@@ -1,9 +1,10 @@
 import type { User } from '@supabase/supabase-js';
 import { Bell, CheckCircle2, X } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BottomNav } from './components/BottomNav.tsx';
 import { DesktopSidebar } from './components/DesktopSidebar.tsx';
 import { HomeDashboard } from './components/HomeDashboard.tsx';
+import type { InsightsSection } from './components/InsightsView.tsx';
 import type { LibraryState } from './components/LibraryView.tsx';
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
 import { TopBar } from './components/TopBar.tsx';
@@ -11,6 +12,7 @@ import { TopBar } from './components/TopBar.tsx';
 import { useNotifications } from './hooks/useNotifications.ts';
 import { useTheme } from './hooks/useTheme.ts';
 import { aiApi } from './lib/api.ts';
+import { assistantRepo } from './lib/assistantRepository.ts';
 import { formatFriendlyDue, suggestCategoryId } from './lib/helpers.ts';
 import {
   getCurrentKovaState,
@@ -23,21 +25,27 @@ import {
   resetToHomeHistory,
 } from './lib/navigationHistory.ts';
 import type { NavTab } from './lib/navigationItems.ts';
+import { computeProductivityMetrics, getTodayYmd } from './lib/productivity.ts';
 import { supabase } from './lib/supabase.ts';
 import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
 import type {
+  AiChatMessage,
+  AiRecommendation,
   CategoryIconName,
+  Habit,
+  HabitLog,
   Item,
   ItemType,
   RecurrenceType,
   VoiceCaptureMode,
   VoiceInterpretationResult,
   VoiceLanguage,
+  WeeklyReviewReport,
   WorkspaceBootstrap,
 } from './shared/types.ts';
 
 // Keep the initial dashboard bundle small; load auth/setup, secondary screens,
-// and the voice/quick-add workflow only when needed.
+// and the voice/quick-add/AI workflows only when needed.
 const AuthScreen = lazy(() =>
   import('./components/AuthScreen.tsx').then((module) => ({ default: module.AuthScreen })),
 );
@@ -60,6 +68,14 @@ const SettingsView = lazy(() =>
 );
 const QuickAddSheet = lazy(() =>
   import('./components/QuickAddSheet.tsx').then((module) => ({ default: module.QuickAddSheet })),
+);
+const AiAssistantModal = lazy(() =>
+  import('./components/AiAssistantModal.tsx').then((module) => ({
+    default: module.AiAssistantModal,
+  })),
+);
+const InsightsView = lazy(() =>
+  import('./components/InsightsView.tsx').then((module) => ({ default: module.InsightsView })),
 );
 
 interface ToastState {
@@ -97,6 +113,25 @@ export default function App() {
     sort: 'newest',
     voiceBanner: null,
   });
+
+  // Proactive Kova AI Assistant, Recommendations, Weekly Review & Habits state
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiInitialTab, setAiInitialTab] = useState<'chat' | 'recommendations'>('chat');
+  const [aiWeeklyContext, setAiWeeklyContext] = useState<string | null>(null);
+  const [insightsSection, setInsightsSection] = useState<InsightsSection>('productivity');
+  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  const [habits, setHabits] = useState<Habit[]>([]);
+  const [habitLogs, setHabitLogs] = useState<HabitLog[]>([]);
+  const [recommendations, setRecommendations] = useState<AiRecommendation[]>([]);
+  const [cloudTablesReady, setCloudTablesReady] = useState(true);
+  const [recommendationsLoading, setRecommendationsLoading] = useState(false);
+  const [recommendationsError, setRecommendationsError] = useState<string | null>(null);
+  const [weeklyReview, setWeeklyReview] = useState<WeeklyReviewReport | null>(null);
+  const [weeklyReviewLoading, setWeeklyReviewLoading] = useState(false);
+  const [weeklyReviewError, setWeeklyReviewError] = useState<string | null>(null);
 
   // Confirmation toast
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -148,6 +183,19 @@ export default function App() {
       const ws = await supabaseRepo.bootstrapWorkspace(user);
       loadedUserIdRef.current = user.id;
       setWorkspace(ws);
+      // Load optional assistant data (habits, logs, saved recommendations) non-blockingly
+      void assistantRepo
+        .loadAssistantData(user.id)
+        .then((data) => {
+          if (loadedUserIdRef.current !== user.id) return;
+          setHabits(data.habits);
+          setHabitLogs(data.habitLogs);
+          setRecommendations(data.recommendations);
+          setCloudTablesReady(data.cloudTablesReady);
+        })
+        .catch(() => {
+          // Non-fatal; workspace remains fully usable
+        });
     } catch (err: unknown) {
       loadedUserIdRef.current = null;
       if (err instanceof SchemaNotInitializedError) {
@@ -195,6 +243,13 @@ export default function App() {
         setWorkspace(null);
         setNeedsSchemaSetup(false);
         setLoadError(null);
+        setHabits([]);
+        setHabitLogs([]);
+        setRecommendations([]);
+        setChatMessages([]);
+        setWeeklyReview(null);
+        setAiOpen(false);
+        setAiWeeklyContext(null);
       }
     });
 
@@ -315,6 +370,9 @@ export default function App() {
         setEditingItem(null);
         setQuickAddVoiceStart(false);
       }
+      if (next.modal !== 'ai-assistant') {
+        setAiOpen(false);
+      }
       setActiveTab(next.tab);
       setSelectedCategoryId(next.categoryId);
     };
@@ -329,6 +387,7 @@ export default function App() {
         setQuickAddOpen(false);
         setEditingItem(null);
         setQuickAddVoiceStart(false);
+        setAiOpen(false);
         setActiveTab('home');
         setSelectedCategoryId(null);
         resetToHomeHistory();
@@ -346,20 +405,22 @@ export default function App() {
         return;
       }
 
-      if (tab === activeTab && selectedCategoryId === null && !quickAddOpen) {
+      if (tab === activeTab && selectedCategoryId === null && !quickAddOpen && !aiOpen) {
         return;
       }
 
+      setAiOpen(false);
       setActiveTab(tab);
       setSelectedCategoryId(null);
 
-      if (opts?.replaceIfModal && getCurrentKovaState()?.modal === 'quick-add') {
+      const currentModal = getCurrentKovaState()?.modal;
+      if (opts?.replaceIfModal && (currentModal === 'quick-add' || currentModal === 'ai-assistant')) {
         replaceKovaState({ tab, categoryId: null, modal: null });
       } else {
         pushKovaState({ tab, categoryId: null, modal: null });
       }
     },
-    [activeTab, selectedCategoryId, quickAddOpen],
+    [activeTab, selectedCategoryId, quickAddOpen, aiOpen],
   );
 
   const handleSelectCategory = useCallback(
@@ -425,11 +486,24 @@ export default function App() {
     popModalHistoryIfActive('quick-add');
   }, []);
 
-  // Fast keyboard shortcuts (N for Quick Add, V for Voice)
+  const openAiAssistant = useCallback((tab: 'chat' | 'recommendations' = 'chat') => {
+    setAiInitialTab(tab);
+    setAiOpen(true);
+    if (getCurrentKovaState()?.modal !== 'ai-assistant') {
+      pushModalHistory('ai-assistant');
+    }
+  }, []);
+
+  const closeAiAssistant = useCallback(() => {
+    setAiOpen(false);
+    popModalHistoryIfActive('ai-assistant');
+  }, []);
+
+  // Fast keyboard shortcuts (N for Quick Add, V for Voice, A for Kova AI Assistant)
   useEffect(() => {
     if (!workspace) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (quickAddOpen) return;
+      if (quickAddOpen || aiOpen) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -447,11 +521,14 @@ export default function App() {
       } else if (e.key === 'v' || e.key === 'V') {
         e.preventDefault();
         openQuickAdd({ voice: true });
+      } else if (e.key === 'a' || e.key === 'A') {
+        e.preventDefault();
+        openAiAssistant('chat');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [workspace, quickAddOpen, openQuickAdd]);
+  }, [workspace, quickAddOpen, aiOpen, openQuickAdd, openAiAssistant]);
 
   // CRUD handlers backed directly by Supabase
   const handleSaveManual = async (payload: {
@@ -924,8 +1001,322 @@ export default function App() {
     setActiveTab('home');
     setSelectedCategoryId(null);
     setQuickAddOpen(false);
+    setAiOpen(false);
+    setAiWeeklyContext(null);
+    setHabits([]);
+    setHabitLogs([]);
+    setRecommendations([]);
+    setChatMessages([]);
+    setWeeklyReview(null);
     resetToHomeHistory();
   };
+
+  // Deterministic Productivity Score (real recorded data only)
+  const tzForMetrics = workspace?.profile.timezone || 'Asia/Kolkata';
+  const productivityMetrics = useMemo(
+    () => computeProductivityMetrics(workspace?.items || [], habits, habitLogs, tzForMetrics),
+    [workspace?.items, habits, habitLogs, tzForMetrics],
+  );
+
+  const pendingRecommendations = useMemo(
+    () => recommendations.filter((r) => r.status === 'pending'),
+    [recommendations],
+  );
+
+  // Kova AI Chat handler
+  const handleSendAiMessage = useCallback(
+    async (rawText: string) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      const cleaned = rawText.trim();
+      if (!cleaned) return;
+
+      const userMsg: AiChatMessage = {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        content: cleaned,
+        createdAt: new Date().toISOString(),
+      };
+      const priorHistory = chatMessages;
+      setChatMessages((prev) => [...prev, userMsg]);
+      setChatLoading(true);
+      setChatError(null);
+
+      try {
+        const { reply } = await aiApi.chat({
+          message: cleaned,
+          history: priorHistory,
+          displayName: ws.profile.displayName,
+          timezone: ws.profile.timezone || 'Asia/Kolkata',
+          voiceLanguage: ws.profile.voiceLanguage || 'auto',
+          categories: ws.categories,
+          items: ws.items,
+          habits,
+          habitLogs,
+          productivity: productivityMetrics,
+          weeklyReviewContext: aiWeeklyContext || undefined,
+        });
+        const assistantMsg: AiChatMessage = {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          content: reply,
+          createdAt: new Date().toISOString(),
+        };
+        setChatMessages((prev) => [...prev, assistantMsg]);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Kova AI could not respond right now.';
+        setChatError(msg);
+        throw err;
+      } finally {
+        setChatLoading(false);
+      }
+    },
+    [chatMessages, habits, habitLogs, productivityMetrics, aiWeeklyContext],
+  );
+
+  // Proactive Recommendations handlers
+  const handleRefreshRecommendations = useCallback(async () => {
+    const ws = workspaceRef.current;
+    const user = authUserRef.current;
+    if (!ws || !user || recommendationsLoading) return;
+
+    setRecommendationsLoading(true);
+    setRecommendationsError(null);
+    try {
+      const dismissedTitles = recommendations
+        .filter((r) => r.status === 'dismissed')
+        .map((r) => r.title);
+      const { recommendations: generated } = await aiApi.generateRecommendations({
+        displayName: ws.profile.displayName,
+        timezone: ws.profile.timezone || 'Asia/Kolkata',
+        categories: ws.categories,
+        items: ws.items,
+        habits,
+        habitLogs,
+        productivity: productivityMetrics,
+        dismissedTitles,
+      });
+      const persisted = await assistantRepo.persistGeneratedRecommendations(
+        user.id,
+        generated,
+        recommendations,
+      );
+      setRecommendations(persisted);
+      showToast(
+        generated.length > 0 ? `${generated.length} suggestions ready` : 'Workspace looks clean',
+        generated.length > 0
+          ? 'Review and approve before any changes apply.'
+          : 'No urgent changes needed right now.',
+      );
+    } catch (err: unknown) {
+      setRecommendationsError(
+        err instanceof Error ? err.message : 'Could not analyze workspace right now.',
+      );
+    } finally {
+      setRecommendationsLoading(false);
+    }
+  }, [recommendations, recommendationsLoading, habits, habitLogs, productivityMetrics, showToast]);
+
+  const handleApplyRecommendation = useCallback(
+    async (rec: AiRecommendation) => {
+      const ws = workspaceRef.current;
+      const user = authUserRef.current;
+      if (!ws || !user || rec.status !== 'pending') return;
+
+      const result = await assistantRepo.applyRecommendationChanges({
+        userId: user.id,
+        recommendation: rec,
+        categories: ws.categories,
+        items: ws.items,
+        habits,
+      });
+
+      setWorkspace((prev) =>
+        prev ? { ...prev, categories: result.categories, items: result.items } : prev,
+      );
+      setHabits(result.habits);
+
+      const appliedRec: AiRecommendation = {
+        ...rec,
+        status: 'applied',
+        appliedAt: new Date().toISOString(),
+      };
+      const updatedList = await assistantRepo.updateRecommendationRecord(
+        user.id,
+        appliedRec,
+        recommendations,
+      );
+      setRecommendations(updatedList);
+
+      if (result.failures.length > 0) {
+        showToast('Partially applied', result.failures[0]);
+      } else {
+        showToast('Applied ✓', rec.title);
+      }
+    },
+    [habits, recommendations, showToast],
+  );
+
+  const handleSaveEditedRecommendation = useCallback(
+    async (updatedRec: AiRecommendation) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      const next = await assistantRepo.updateRecommendationRecord(
+        user.id,
+        updatedRec,
+        recommendations,
+      );
+      setRecommendations(next);
+      showToast('Edits saved', 'Click Apply when you are ready to run this change.');
+    },
+    [recommendations, showToast],
+  );
+
+  const handleRefineRecommendation = useCallback(
+    async (rec: AiRecommendation, instruction: string) => {
+      const ws = workspaceRef.current;
+      const user = authUserRef.current;
+      if (!ws || !user) throw new Error('Workspace not ready.');
+
+      const res = await aiApi.refineRecommendation({
+        recommendation: rec,
+        instruction,
+        timezone: ws.profile.timezone || 'Asia/Kolkata',
+        categories: ws.categories,
+        items: ws.items,
+      });
+      const mergedRec: AiRecommendation = {
+        ...res.recommendation,
+        id: rec.id,
+        status: 'pending',
+        createdAt: rec.createdAt,
+      };
+      const next = await assistantRepo.updateRecommendationRecord(
+        user.id,
+        mergedRec,
+        recommendations,
+      );
+      setRecommendations(next);
+      return { recommendation: mergedRec, assistantNote: res.assistantNote };
+    },
+    [recommendations],
+  );
+
+  const handleDismissRecommendation = useCallback(
+    async (rec: AiRecommendation) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      const dismissed: AiRecommendation = { ...rec, status: 'dismissed' };
+      const next = await assistantRepo.updateRecommendationRecord(
+        user.id,
+        dismissed,
+        recommendations,
+      );
+      setRecommendations(next);
+      showToast('Suggestion dismissed', rec.title);
+    },
+    [recommendations, showToast],
+  );
+
+  // Weekly Review handlers
+  const handleGenerateWeeklyReview = useCallback(async () => {
+    const ws = workspaceRef.current;
+    if (!ws || weeklyReviewLoading) return;
+    setWeeklyReviewLoading(true);
+    setWeeklyReviewError(null);
+    try {
+      const { review } = await aiApi.generateWeeklyReview({
+        displayName: ws.profile.displayName,
+        timezone: ws.profile.timezone || 'Asia/Kolkata',
+        categories: ws.categories,
+        items: ws.items,
+        habits,
+        habitLogs,
+        productivity: productivityMetrics,
+      });
+      setWeeklyReview(review);
+    } catch (err: unknown) {
+      setWeeklyReviewError(
+        err instanceof Error ? err.message : 'Could not generate your weekly review right now.',
+      );
+    } finally {
+      setWeeklyReviewLoading(false);
+    }
+  }, [weeklyReviewLoading, habits, habitLogs, productivityMetrics]);
+
+  const handleAskAboutWeeklyReview = useCallback(
+    (review: WeeklyReviewReport) => {
+      const summary = [
+        `Period: ${review.periodLabel}`,
+        `Headline: ${review.headline}`,
+        `Accomplished: ${review.accomplished.join('; ') || 'None'}`,
+        `Unfinished: ${review.unfinished.join('; ') || 'None'}`,
+        `Top categories: ${review.topCategories.map((c) => `${c.name} (${c.count})`).join(', ') || 'None'}`,
+        `Trend: ${review.productivityTrend}`,
+        `Consistency: ${review.consistencyNote}`,
+        `Next week priorities: ${review.nextWeekPriorities.join('; ') || 'None'}`,
+      ].join('\n');
+      setAiWeeklyContext(summary);
+      openAiAssistant('chat');
+    },
+    [openAiAssistant],
+  );
+
+  // Habit CRUD & daily check-in handlers
+  const handleCreateHabit = useCallback(
+    async (payload: { name: string; targetDaysPerWeek: number; color: string }) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      const created = await assistantRepo.createHabit(user.id, payload);
+      setHabits((prev) => [...prev, created]);
+      showToast('Habit added ✓', created.name);
+    },
+    [showToast],
+  );
+
+  const handleUpdateHabit = useCallback(
+    async (
+      habitId: string,
+      patch: { name?: string; targetDaysPerWeek?: number; color?: string; active?: boolean },
+    ) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      const updated = await assistantRepo.updateHabit(user.id, habitId, patch);
+      setHabits((prev) => prev.map((h) => (h.id === updated.id ? updated : h)));
+    },
+    [],
+  );
+
+  const handleDeleteHabit = useCallback(
+    async (habitId: string) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      await assistantRepo.deleteHabit(user.id, habitId);
+      setHabits((prev) => prev.filter((h) => h.id !== habitId));
+      setHabitLogs((prev) => prev.filter((l) => l.habitId !== habitId));
+      showToast('Habit removed');
+    },
+    [showToast],
+  );
+
+  const handleToggleHabitToday = useCallback(
+    async (habitId: string) => {
+      const user = authUserRef.current;
+      const ws = workspaceRef.current;
+      if (!user || !ws) return;
+      const todayYmd = getTodayYmd(ws.profile.timezone || 'Asia/Kolkata');
+      const existing = habitLogs.find((l) => l.habitId === habitId && l.loggedDate === todayYmd);
+      const res = await assistantRepo.toggleHabitLog(user.id, habitId, todayYmd, existing);
+      if (res.added) {
+        setHabitLogs((prev) => [res.added!, ...prev]);
+        const habit = habits.find((h) => h.id === habitId);
+        if (habit) showToast('Checked in ✓', habit.name);
+      } else if (res.removedLogId) {
+        setHabitLogs((prev) => prev.filter((l) => l.id !== res.removedLogId));
+      }
+    },
+    [habitLogs, habits, showToast],
+  );
 
   const screenFallback = (
     <div className="min-h-screen bg-canvas flex items-center justify-center">
@@ -1008,7 +1399,12 @@ export default function App() {
         displayName={workspace.profile.displayName}
         email={workspace.profile.email}
         avatarUrl={workspace.profile.avatarUrl}
+        pendingRecommendationsCount={pendingRecommendations.length}
         onSelectTab={(tab) => navigateToTab(tab)}
+        onOpenInsights={() => {
+          setInsightsSection('productivity');
+          navigateToTab('insights');
+        }}
         onOpenSettings={() => navigateToTab('settings')}
         onOpenQuickAdd={() => openQuickAdd()}
         onGoHome={() => navigateToTab('home')}
@@ -1018,8 +1414,10 @@ export default function App() {
         activeTab={activeTab}
         avatarUrl={workspace.profile.avatarUrl}
         displayName={workspace.profile.displayName}
+        aiOpen={aiOpen}
+        pendingRecommendationsCount={pendingRecommendations.length}
         onGoHome={() => navigateToTab('home')}
-        onOpenVoice={() => openQuickAdd({ voice: true })}
+        onOpenAiAssistant={() => openAiAssistant('chat')}
         onOpenSettings={() => navigateToTab('settings')}
       />
 
@@ -1032,6 +1430,9 @@ export default function App() {
             profile={workspace.profile}
             categories={workspace.categories}
             items={workspace.items}
+            productivity={productivityMetrics}
+            topRecommendation={pendingRecommendations[0] ?? null}
+            pendingRecommendationsCount={pendingRecommendations.length}
             onQuickTextCapture={handleHomeQuickCapture}
             onOpenVoice={() => openQuickAdd({ voice: true })}
             onOpenQuickAdd={(opts) => openQuickAdd(opts)}
@@ -1042,6 +1443,11 @@ export default function App() {
             onDeleteItem={handleDeleteItem}
             onSnooze={handleSnooze}
             onOpenLibrary={() => navigateToTab('library')}
+            onOpenInsights={() => {
+              setInsightsSection('productivity');
+              navigateToTab('insights');
+            }}
+            onOpenAiRecommendations={() => openAiAssistant('recommendations')}
           />
         )}
 
@@ -1093,6 +1499,38 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'insights' && (
+          <InsightsView
+            initialSection={insightsSection}
+            profile={workspace.profile}
+            categories={workspace.categories}
+            items={workspace.items}
+            habits={habits}
+            habitLogs={habitLogs}
+            productivity={productivityMetrics}
+            recommendations={recommendations}
+            recommendationsLoading={recommendationsLoading}
+            recommendationsError={recommendationsError}
+            weeklyReview={weeklyReview}
+            weeklyReviewLoading={weeklyReviewLoading}
+            weeklyReviewError={weeklyReviewError}
+            cloudTablesReady={cloudTablesReady}
+            onRefreshRecommendations={handleRefreshRecommendations}
+            onApplyRecommendation={handleApplyRecommendation}
+            onSaveEditedRecommendation={handleSaveEditedRecommendation}
+            onRefineRecommendation={handleRefineRecommendation}
+            onDismissRecommendation={handleDismissRecommendation}
+            onGenerateWeeklyReview={handleGenerateWeeklyReview}
+            onAskAboutWeeklyReview={handleAskAboutWeeklyReview}
+            onOpenAiAssistant={(tab) => openAiAssistant(tab)}
+            onCreateHabit={handleCreateHabit}
+            onUpdateHabit={handleUpdateHabit}
+            onDeleteHabit={handleDeleteHabit}
+            onToggleHabitToday={handleToggleHabitToday}
+            onNotify={(title, subtitle) => showToast(title, subtitle)}
+          />
+        )}
+
         {activeTab === 'settings' && (
           <SettingsView
             profile={workspace.profile}
@@ -1132,6 +1570,41 @@ export default function App() {
         onAddExtraReminder={handleAddExtraReminder}
         onDeleteReminder={handleDeleteReminder}
         onDeleteItem={handleDeleteItem}
+          />
+        </Suspense>
+      )}
+
+      {aiOpen && (
+        <Suspense fallback={null}>
+          <AiAssistantModal
+            open={aiOpen}
+            initialTab={aiInitialTab}
+            profile={workspace.profile}
+            categories={workspace.categories}
+            items={workspace.items}
+            messages={chatMessages}
+            chatLoading={chatLoading}
+            chatError={chatError}
+            weeklyReviewContext={aiWeeklyContext}
+            recommendations={recommendations}
+            recommendationsLoading={recommendationsLoading}
+            recommendationsError={recommendationsError}
+            onClose={closeAiAssistant}
+            onSendMessage={handleSendAiMessage}
+            onClearChat={() => {
+              setChatMessages([]);
+              setChatError(null);
+            }}
+            onClearWeeklyContext={() => setAiWeeklyContext(null)}
+            onRefreshRecommendations={handleRefreshRecommendations}
+            onApplyRecommendation={handleApplyRecommendation}
+            onSaveEditedRecommendation={handleSaveEditedRecommendation}
+            onRefineRecommendation={handleRefineRecommendation}
+            onDismissRecommendation={handleDismissRecommendation}
+            onOpenInsights={() => {
+              setInsightsSection('productivity');
+              navigateToTab('insights', { replaceIfModal: true });
+            }}
           />
         </Suspense>
       )}

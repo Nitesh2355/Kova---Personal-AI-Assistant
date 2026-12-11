@@ -142,3 +142,56 @@ export function FavouritesNavIcon({ active = false, className = '' }: NavIconPro
     </svg>
   );
 }
+
+export function InsightsNavIcon({ active = false, className = '' }: NavIconProps) {
+  if (active) {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="currentColor"
+        className={className}
+        aria-hidden="true"
+      >
+        <path d="M5 13a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0v-4a2 2 0 0 1 2-2Zm7-5a2 2 0 0 1 2 2v9a2 2 0 0 1-4 0v-9a2 2 0 0 1 2-2Zm7-5a2 2 0 0 1 2 2v14a2 2 0 0 1-4 0V5a2 2 0 0 1 2-2Z" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="3.5" y="13" width="3.5" height="7.5" rx="1.2" />
+      <rect x="10.25" y="8.5" width="3.5" height="12" rx="1.2" />
+      <rect x="17" y="4" width="3.5" height="16.5" rx="1.2" />
+    </svg>
+  );
+}
+
+export function KovaAiIcon({ className = '' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      {/* Bold geometric 'A' with crisp inner counter */}
+      <path
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M5.5 10.6H7.9L11.6 21.6H9.3L8.55 19.2H4.85L4.1 21.6H1.8L5.5 10.6ZM6.7 13.0L5.45 17.2H7.95L6.7 13.0Z"
+      />
+      {/* Bold geometric 'I' */}
+      <rect x="12.9" y="10.6" width="2.35" height="11.0" rx="0.25" />
+      {/* Large 4-point sparkle above AI */}
+      <path d="M13 1.9C13.55 4.25 14.45 5.15 16.8 5.7C14.45 6.25 13.55 7.15 13 9.5C12.45 7.15 11.55 6.25 9.2 5.7C11.55 5.15 12.45 4.25 13 1.9Z" />
+      {/* Small 4-point sparkle at top-right */}
+      <path d="M18.6 1.0C18.92 2.25 19.35 2.68 20.6 3.0C19.35 3.32 18.92 3.75 18.6 5.0C18.28 3.75 17.85 3.32 16.6 3.0C17.85 2.68 18.28 2.25 18.6 1.0Z" />
+      {/* Medium 4-point sparkle to the right */}
+      <path d="M19.6 6.0C20.02 7.68 20.62 8.28 22.3 8.7C20.62 9.12 20.02 9.72 19.6 11.4C19.18 9.72 18.58 9.12 16.9 8.7C18.58 8.28 19.18 7.68 19.6 6.0Z" />
+    </svg>
+  );
+}

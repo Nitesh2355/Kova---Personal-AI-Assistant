@@ -8,7 +8,14 @@ import {
   isItemUpcoming,
   suggestCategoryId,
 } from '../lib/helpers.ts';
-import type { Category, Item, ItemType, Profile } from '../shared/types.ts';
+import type {
+  AiRecommendation,
+  Category,
+  Item,
+  ItemType,
+  ProductivityMetrics,
+  Profile,
+} from '../shared/types.ts';
 import { CategoryIcon } from './CategoryIcon.tsx';
 import { ItemRow } from './ItemRow.tsx';
 
@@ -16,6 +23,9 @@ interface HomeDashboardProps {
   profile: Profile;
   categories: Category[];
   items: Item[];
+  productivity: ProductivityMetrics;
+  topRecommendation: AiRecommendation | null;
+  pendingRecommendationsCount: number;
   onQuickTextCapture: (text: string, useAi: boolean) => Promise<void>;
   onOpenVoice: () => void;
   onOpenQuickAdd: (opts?: { itemType?: ItemType; categoryId?: string }) => void;
@@ -26,12 +36,17 @@ interface HomeDashboardProps {
   onDeleteItem: (item: Item) => void;
   onSnooze: (reminderId: string, option: '15m' | '1h' | 'tomorrow') => void;
   onOpenLibrary: () => void;
+  onOpenInsights: () => void;
+  onOpenAiRecommendations: () => void;
 }
 
 export function HomeDashboard({
   profile,
   categories,
   items,
+  productivity,
+  topRecommendation,
+  pendingRecommendationsCount,
   onQuickTextCapture,
   onOpenVoice,
   onOpenQuickAdd,
@@ -42,6 +57,8 @@ export function HomeDashboard({
   onDeleteItem,
   onSnooze,
   onOpenLibrary,
+  onOpenInsights,
+  onOpenAiRecommendations,
 }: HomeDashboardProps) {
   const [quickText, setQuickText] = useState('');
   const [capturing, setCapturing] = useState(false);
@@ -239,6 +256,66 @@ export function HomeDashboard({
             </p>
           )}
         </form>
+
+        {/* Subtle Productivity Summary & AI Recommendation Preview */}
+        <div
+          className={`grid grid-cols-1 gap-2.5 ${
+            topRecommendation ? 'sm:grid-cols-2' : ''
+          }`}
+        >
+          <button
+            type="button"
+            onClick={onOpenInsights}
+            className="flex items-center justify-between gap-3 rounded-2xl bg-surface/80 hover:bg-surface border border-edge hover:border-edge-strong px-4 py-3 text-left transition-colors cursor-pointer"
+          >
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                Productivity
+              </p>
+              {productivity.hasEnoughData && productivity.overallScore !== null ? (
+                <p className="mt-0.5 text-sm text-ink truncate tabular-nums">
+                  <strong className="font-semibold text-accent-soft">
+                    {productivity.overallScore}/100
+                  </strong>{' '}
+                  <span className="text-ink-muted text-xs">
+                    · {productivity.completedThisWeek} done this week · {productivity.activeDaysLast7}/7 active days
+                  </span>
+                </p>
+              ) : (
+                <p className="mt-0.5 text-xs text-ink-muted truncate">
+                  Not enough data yet · View Insights, Weekly Review &amp; Habits
+                </p>
+              )}
+            </div>
+            <span className="text-xs font-medium text-accent-soft inline-flex items-center gap-1 shrink-0">
+              Insights
+              <ArrowRight className="w-3.5 h-3.5" />
+            </span>
+          </button>
+
+          {topRecommendation && (
+            <button
+              type="button"
+              onClick={onOpenAiRecommendations}
+              className="flex items-center justify-between gap-3 rounded-2xl bg-[#8215F5]/8 hover:bg-[#8215F5]/14 border border-[#8215F5]/25 hover:border-[#8215F5]/45 px-4 py-3 text-left transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-accent-soft inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3 h-3" />
+                  Kova AI Suggestion
+                  {pendingRecommendationsCount > 1 ? ` (${pendingRecommendationsCount})` : ''}
+                </p>
+                <p className="mt-0.5 text-sm font-medium text-ink truncate">
+                  {topRecommendation.title}
+                </p>
+              </div>
+              <span className="text-xs font-medium text-accent-soft inline-flex items-center gap-1 shrink-0">
+                Review
+                <ArrowRight className="w-3.5 h-3.5" />
+              </span>
+            </button>
+          )}
+        </div>
       </section>
 
       {/* Main Responsive 2-Column Command Grid */}

@@ -21,6 +21,9 @@ export function hasGeminiAudioSupport(): boolean {
   );
 }
 
+const MAX_RECORDING_MS = 90_000;
+const MAX_AUDIO_BLOB_BYTES = Math.floor(2.6 * 1024 * 1024);
+
 export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
   readonly id = 'gemini_audio';
   readonly label = 'Gemini Multilingual Audio';
@@ -29,6 +32,7 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
   private mediaRecorder: MediaRecorder | null = null;
   private mediaStream: MediaStream | null = null;
   private meter: AudioLevelMeterHandle | null = null;
+  private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
   private chunks: Blob[] = [];
   private cancelled = false;
 
@@ -36,7 +40,15 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
     return hasGeminiAudioSupport();
   }
 
+  private clearDurationTimer(): void {
+    if (this.maxDurationTimer !== null) {
+      clearTimeout(this.maxDurationTimer);
+      this.maxDurationTimer = null;
+    }
+  }
+
   private cleanupHardware(onAudioLevel?: (level: number) => void): void {
+    this.clearDurationTimer();
     if (this.meter) {
       this.meter.stop();
       this.meter = null;
@@ -73,7 +85,7 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
 
       const mimeType = pickSupportedAudioMimeType();
       const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
+        ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 48_000 })
         : new MediaRecorder(stream);
       this.mediaRecorder = recorder;
 
@@ -94,6 +106,14 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
         if (blob.size < 400) {
           callbacks.onStageChange('idle');
           callbacks.onError('Recording was too short. Speak clearly and tap stop when finished.');
+          return;
+        }
+
+        if (blob.size > MAX_AUDIO_BLOB_BYTES) {
+          callbacks.onStageChange('idle');
+          callbacks.onError(
+            'Recording was too long for voice upload. Keep voice commands under 90 seconds.',
+          );
           return;
         }
 
@@ -122,6 +142,9 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
 
       callbacks.onStageChange('listening');
       recorder.start(250);
+      this.maxDurationTimer = setTimeout(() => {
+        this.stop();
+      }, MAX_RECORDING_MS);
     } catch (err: unknown) {
       this.cleanupHardware(callbacks.onAudioLevel);
       callbacks.onStageChange('idle');
@@ -137,6 +160,7 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
   }
 
   stop(): void {
+    this.clearDurationTimer();
     try {
       if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
         this.mediaRecorder.stop();
@@ -148,6 +172,7 @@ export class GeminiAudioSpeechProvider implements VoiceSpeechProvider {
 
   cancel(): void {
     this.cancelled = true;
+    this.clearDurationTimer();
     try {
       if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
         this.mediaRecorder.ondataavailable = null;

@@ -1,13 +1,16 @@
-import { Mic, User } from 'lucide-react';
+import { User } from 'lucide-react';
 import { NAV_TAB_LABELS, type NavTab } from '../lib/navigationItems.ts';
+import { KovaAiIcon } from './NavIcons.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface TopBarProps {
   activeTab: NavTab;
   avatarUrl?: string | null;
   displayName?: string;
+  aiOpen?: boolean;
+  pendingRecommendationsCount?: number;
   onOpenSettings: () => void;
-  onOpenVoice: () => void;
+  onOpenAiAssistant: () => void;
   onGoHome: () => void;
 }
 
@@ -15,14 +18,16 @@ export function TopBar({
   activeTab,
   avatarUrl,
   displayName,
+  aiOpen = false,
+  pendingRecommendationsCount = 0,
   onOpenSettings,
-  onOpenVoice,
+  onOpenAiAssistant,
   onGoHome,
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-20 bg-canvas/85 backdrop-blur-md border-b border-edge">
       <div className="w-full max-w-6xl mx-auto h-14 lg:h-16 px-4 sm:px-6 lg:px-10 flex items-center justify-between gap-4">
-        {/* Mobile/Tablet (<1024px): Kova wordmark; Desktop (>=1024px): current view label */}
+        {/* Mobile/Tablet (<1024px): Kova logo & wordmark; Desktop (>=1024px): current view label */}
         <button
           type="button"
           onClick={onGoHome}
@@ -41,19 +46,30 @@ export function TopBar({
           {NAV_TAB_LABELS[activeTab]}
         </span>
 
-        {/* Actions: Speak voice assistant always accessible; Profile icon/avatar on mobile/tablet */}
+        {/* Actions: Distinctive Kova AI Assistant trigger + Profile icon/avatar */}
         <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton compact />
 
           <button
             type="button"
-            onClick={onOpenVoice}
-            aria-label="Open voice assistant"
-            title="Speak a command (V)"
-            className="inline-flex items-center gap-2 h-10 px-3.5 rounded-xl bg-surface hover:bg-elevated border border-edge-strong text-sm font-medium text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={onOpenAiAssistant}
+            aria-label="Open Kova AI Assistant"
+            aria-expanded={aiOpen}
+            title="Kova AI Assistant (A)"
+            className={`relative inline-flex items-center justify-center gap-2 h-10 w-10 sm:w-auto sm:px-3.5 rounded-xl border text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8215F5] ${
+              aiOpen
+                ? 'bg-[#8215F5]/20 border-[#8215F5]/60 text-accent-soft shadow-[0_0_16px_rgba(130,21,245,0.28)]'
+                : 'bg-[#8215F5]/10 hover:bg-[#8215F5]/18 border-[#8215F5]/30 text-accent-soft hover:border-[#8215F5]/50'
+            }`}
           >
-            <Mic className="w-4 h-4 text-accent-soft" />
-            <span className="hidden sm:inline">Speak</span>
+            <KovaAiIcon className="w-[22px] h-[22px] shrink-0" />
+            <span className="hidden sm:inline text-ink">Kova AI</span>
+            {pendingRecommendationsCount > 0 && (
+              <span
+                aria-label={`${pendingRecommendationsCount} AI recommendations`}
+                className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#8215F5] ring-2 ring-canvas"
+              />
+            )}
           </button>
 
           <button

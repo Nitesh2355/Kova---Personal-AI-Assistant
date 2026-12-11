@@ -128,3 +128,135 @@ export interface WorkspaceBootstrap {
   items: Item[];
   reminders: Reminder[];
 }
+
+// =========================================================================
+// Proactive Personal AI Assistant, Recommendations, Insights & Habits Types
+// =========================================================================
+
+export interface Habit {
+  id: string;
+  userId: string;
+  name: string;
+  targetDaysPerWeek: number;
+  color: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HabitLog {
+  id: string;
+  userId: string;
+  habitId: string;
+  loggedDate: string; // YYYY-MM-DD in user's local timezone
+  createdAt: string;
+}
+
+export type RecommendationCategory =
+  | 'category'
+  | 'task'
+  | 'organization'
+  | 'productivity'
+  | 'growth';
+
+export type RecommendationStatus = 'pending' | 'applied' | 'dismissed';
+
+export type RecommendationActionType =
+  | 'merge_categories'
+  | 'create_category'
+  | 'rename_category'
+  | 'reassign_items'
+  | 'delete_duplicate_items'
+  | 'prioritize_items'
+  | 'reschedule_items'
+  | 'create_habit';
+
+export interface RecommendationAction {
+  type: RecommendationActionType;
+  description: string;
+  // Category operations
+  sourceCategoryNames?: string[];
+  targetCategoryName?: string;
+  newCategoryColor?: string;
+  newCategoryIcon?: CategoryIconName;
+  // Item operations
+  itemIds?: string[];
+  itemTitles?: string[];
+  dueAt?: string | null;
+  markFavourite?: boolean;
+  // Habit creation
+  habitName?: string;
+  targetDaysPerWeek?: number;
+}
+
+export interface AiRecommendation {
+  id: string;
+  category: RecommendationCategory;
+  title: string;
+  summary: string;
+  reason: string;
+  expectedBenefit: string;
+  proposedChanges: RecommendationAction[];
+  isDestructive: boolean;
+  status: RecommendationStatus;
+  createdAt: string;
+  appliedAt?: string | null;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+}
+
+export interface WeeklyReviewReport {
+  generatedAt: string;
+  periodLabel: string;
+  headline: string;
+  accomplished: string[];
+  unfinished: string[];
+  topCategories: Array<{ name: string; count: number; note: string }>;
+  productivityTrend: string;
+  consistencyNote: string;
+  keyIdeas: string[];
+  nextWeekPriorities: string[];
+}
+
+export interface ProductivityFactor {
+  label: string;
+  valueLabel: string;
+  score: number;
+  weight: number;
+  detail: string;
+}
+
+export interface DailyActivityPoint {
+  date: string; // YYYY-MM-DD
+  label: string; // Mon, Tue, ...
+  completed: number;
+  habitsDone: number;
+}
+
+export interface ProductivityMetrics {
+  hasEnoughData: boolean;
+  overallScore: number | null;
+  todayScore: number | null;
+  weeklyScore: number | null;
+  monthlyScore: number | null;
+  completedTotal: number;
+  completedToday: number;
+  completedThisWeek: number;
+  completedThisMonth: number;
+  pendingTasks: number;
+  overdueTasks: number;
+  ideasAndNotesCount: number;
+  activeDaysLast7: number;
+  activeDaysLast30: number;
+  habitConsistencyPercent: number | null;
+  trendDirection: 'up' | 'steady' | 'down' | 'insufficient';
+  trendLabel: string;
+  explanation: string;
+  factors: ProductivityFactor[];
+  last7Days: DailyActivityPoint[];
+}

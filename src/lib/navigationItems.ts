@@ -7,8 +7,8 @@ import {
   type NavIconProps,
 } from '../components/NavIcons.tsx';
 
-export type NavTab = 'home' | 'library' | 'categories' | 'favourites' | 'settings';
-export type PrimaryNavTab = Exclude<NavTab, 'settings'>;
+export type PrimaryNavTab = 'home' | 'library' | 'categories' | 'favourites';
+export type NavTab = PrimaryNavTab | 'insights' | 'settings';
 
 export interface NavItemConfig {
   id: PrimaryNavTab;
@@ -28,5 +28,6 @@ export const NAV_TAB_LABELS: Record<NavTab, string> = {
   library: 'Tasks',
   categories: 'Categories',
   favourites: 'Favourites',
+  insights: 'Insights',
   settings: 'Settings',
 };

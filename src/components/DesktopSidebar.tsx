@@ -4,13 +4,16 @@ import {
   type NavTab,
   type PrimaryNavTab,
 } from '../lib/navigationItems.ts';
+import { InsightsNavIcon } from './NavIcons.tsx';
 
 interface DesktopSidebarProps {
   activeTab: NavTab;
   displayName: string;
   email: string;
   avatarUrl?: string | null;
+  pendingRecommendationsCount?: number;
   onSelectTab: (tab: PrimaryNavTab) => void;
+  onOpenInsights: () => void;
   onOpenSettings: () => void;
   onOpenQuickAdd: () => void;
   onGoHome: () => void;
@@ -21,12 +24,15 @@ export function DesktopSidebar({
   displayName,
   email,
   avatarUrl,
+  pendingRecommendationsCount = 0,
   onSelectTab,
+  onOpenInsights,
   onOpenSettings,
   onOpenQuickAdd,
   onGoHome,
 }: DesktopSidebarProps) {
   const isSettingsActive = activeTab === 'settings';
+  const isInsightsActive = activeTab === 'insights';
 
   return (
     <aside
@@ -92,6 +98,33 @@ export function DesktopSidebar({
             </button>
           );
         })}
+
+        <div className="pt-2 mt-2 border-t border-edge/70">
+          <button
+            type="button"
+            onClick={onOpenInsights}
+            aria-current={isInsightsActive ? 'page' : undefined}
+            className={`relative w-full h-11 px-3.5 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8215F5] cursor-pointer ${
+              isInsightsActive
+                ? 'bg-[#8215F5]/14 text-accent-soft'
+                : 'text-ink-muted hover:text-ink hover:bg-tint'
+            }`}
+          >
+            {isInsightsActive && (
+              <span
+                aria-hidden="true"
+                className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-r-full bg-[#8215F5]"
+              />
+            )}
+            <InsightsNavIcon active={isInsightsActive} className="w-[18px] h-[18px] shrink-0" />
+            <span className="truncate flex-1 text-left">Insights</span>
+            {pendingRecommendationsCount > 0 && (
+              <span className="text-[11px] font-semibold tabular-nums text-accent-soft">
+                {pendingRecommendationsCount}
+              </span>
+            )}
+          </button>
+        </div>
       </nav>
 
       {/* Bottom Profile & Settings destination */}

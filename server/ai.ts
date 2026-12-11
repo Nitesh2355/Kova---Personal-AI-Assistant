@@ -1,45 +1,63 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import crypto from 'crypto';
+import { ThinkingLevel, Type, type Schema } from '@google/genai';
 import type {
+  AiRecommendation,
   ItemStatus,
   ItemType,
+  RecommendationAction,
+  RecommendationActionType,
+  RecommendationCategory,
   VoiceInterpretationResult,
   VoiceLanguage,
+  WeeklyReviewReport,
 } from '../src/shared/types.ts';
+import { getAiProvider } from './aiProvider.ts';
 
 export interface PromptCategory {
   id: string;
   name: string;
+  isSystemInbox?: boolean;
 }
 
 export interface PromptItem {
   id: string;
   title: string;
+  description?: string;
   itemType: ItemType;
   status: ItemStatus;
   categoryId: string;
+  isFavourite?: boolean;
   dueAt: string | null;
+  completedAt?: string | null;
+  createdAt?: string;
 }
 
-let cachedAi: GoogleGenAI | null = null;
+export interface PromptHabit {
+  id: string;
+  name: string;
+  targetDaysPerWeek: number;
+  active: boolean;
+  currentStreak: number;
+  weeklyCompleted: number;
+}
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.',
-    );
-  }
-  if (!cachedAi) {
-    cachedAi = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return cachedAi;
+export interface PromptProductivitySummary {
+  hasEnoughData: boolean;
+  overallScore: number | null;
+  todayScore: number | null;
+  weeklyScore: number | null;
+  monthlyScore: number | null;
+  completedThisWeek: number;
+  completedThisMonth: number;
+  pendingTasks: number;
+  overdueTasks: number;
+  activeDaysLast7: number;
+  habitConsistencyPercent: number | null;
+}
+
+export interface ChatTurnInput {
+  role: 'user' | 'assistant';
+  content: string;
 }
 
 export async function transcribeMultilingualAudio(
@@ -47,8 +65,7 @@ export async function transcribeMultilingualAudio(
   mimeType: string,
   preferredLanguage: VoiceLanguage,
 ): Promise<string> {
-  const ai = getAiClient();
-  const cleanMime = mimeType.split(';')[0].trim() || 'audio/webm';
+  const provider = getAiProvider();
   const langHint =
     preferredLanguage === 'hi'
       ? 'The speaker is likely speaking Hindi or Hinglish.'
@@ -56,24 +73,11 @@ export async function transcribeMultilingualAudio(
         ? 'The speaker is likely speaking English.'
         : 'The speaker may speak English, Hindi, or Hinglish (Hindi mixed with English words). Preserve natural phrasing accurately (use Latin script for Hinglish/English and Devanagari or clean Hinglish for Hindi).';
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.5-transcribe',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: cleanMime,
-            data: base64Audio,
-          },
-        },
-        {
-          text: `Transcribe this voice command verbatim without adding commentary. ${langHint} Keep brand names like YouTube, iQOO, OnePlus, GROVITY accurate.`,
-        },
-      ],
-    },
+  return provider.transcribeAudio({
+    base64Audio,
+    mimeType,
+    prompt: `Transcribe this voice command verbatim without adding commentary. ${langHint} Keep brand names like YouTube, iQOO, OnePlus, GROVITY accurate.`,
   });
-
-  return (response.text ?? '').trim();
 }
 
 function getLocalDateParts(nowIso: string, timezone: string): {
@@ -100,7 +104,6 @@ function getLocalDateParts(nowIso: string, timezone: string): {
       map[p.type] = p.value;
     }
     const localFormatted = `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}:${map.second}`;
-    // Calculate UTC offset for the target timezone
     const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
     const tzDate = new Date(date.toLocaleString('en-US', { timeZone: timezone }));
     const diffMin = Math.round((tzDate.getTime() - utcDate.getTime()) / 60000);
@@ -122,6 +125,62 @@ function getLocalDateParts(nowIso: string, timezone: string): {
   }
 }
 
+function serializeWorkspaceContext(params: {
+  displayName?: string;
+  timezone: string;
+  nowIso: string;
+  categories: PromptCategory[];
+  items: PromptItem[];
+  habits?: PromptHabit[];
+  productivity?: PromptProductivitySummary;
+}): string {
+  const { localFormatted, weekday, isoOffset } = getLocalDateParts(params.nowIso, params.timezone);
+  const categoryById = new Map(params.categories.map((c) => [c.id, c.name]));
+
+  const catLines = params.categories.map((c) => {
+    const pendingCount = params.items.filter(
+      (i) => i.categoryId === c.id && i.status === 'pending',
+    ).length;
+    const totalCount = params.items.filter((i) => i.categoryId === c.id).length;
+    return `- "${c.name}" (id=${c.id}, pending=${pendingCount}, total=${totalCount}${c.isSystemInbox ? ', systemInbox=true' : ''})`;
+  });
+
+  const itemLines = params.items.slice(0, 120).map((item) => {
+    const cat = categoryById.get(item.categoryId) ?? 'Inbox';
+    const fav = item.isFavourite ? ' [FAV]' : '';
+    const desc = item.description ? ` | note="${item.description.slice(0, 90)}"` : '';
+    const done = item.completedAt ? ` | doneAt=${item.completedAt}` : '';
+    return `- id="${item.id}" | type=${item.itemType} | status=${item.status}${fav} | cat="${cat}" | title="${item.title}" | due=${item.dueAt ?? 'none'}${done}${desc}`;
+  });
+
+  const habitLines = (params.habits || []).map(
+    (h) =>
+      `- "${h.name}" (active=${h.active}, target=${h.targetDaysPerWeek}d/wk, thisWeek=${h.weeklyCompleted}, streak=${h.currentStreak}d)`,
+  );
+
+  const prodSummary = params.productivity
+    ? params.productivity.hasEnoughData
+      ? `Overall=${params.productivity.overallScore}/100, Today=${params.productivity.todayScore ?? 'n/a'}, Weekly=${params.productivity.weeklyScore}/100, Monthly=${params.productivity.monthlyScore}/100, CompletedThisWeek=${params.productivity.completedThisWeek}, CompletedThisMonth=${params.productivity.completedThisMonth}, Pending=${params.productivity.pendingTasks}, Overdue=${params.productivity.overdueTasks}, ActiveDaysLast7=${params.productivity.activeDaysLast7}/7, HabitConsistency=${params.productivity.habitConsistencyPercent ?? 'n/a'}%`
+      : `Not enough recorded activity yet (CompletedThisWeek=${params.productivity.completedThisWeek}, Pending=${params.productivity.pendingTasks}, Overdue=${params.productivity.overdueTasks})`
+    : 'Not provided';
+
+  return `User: ${params.displayName || 'Personal'}
+Current local time: ${localFormatted} (${weekday})
+Timezone: ${params.timezone} (UTC offset ${isoOffset})
+
+Productivity Metrics (real recorded data):
+${prodSummary}
+
+Categories (${params.categories.length}):
+${catLines.join('\n') || '(None)'}
+
+Items (${params.items.length} total, showing up to 120):
+${itemLines.join('\n') || '(No items yet)'}
+
+Tracked Habits (${habitLines.length}):
+${habitLines.join('\n') || '(No habits tracked yet)'}`;
+}
+
 export async function interpretNaturalCommand(params: {
   transcript: string;
   categories: PromptCategory[];
@@ -130,7 +189,7 @@ export async function interpretNaturalCommand(params: {
   voiceLanguage: VoiceLanguage;
   clientNowIso?: string;
 }): Promise<VoiceInterpretationResult> {
-  const ai = getAiClient();
+  const provider = getAiProvider();
   const nowIso = params.clientNowIso || new Date().toISOString();
   const { localFormatted, weekday, isoOffset } = getLocalDateParts(nowIso, params.timezone);
 
@@ -155,104 +214,102 @@ ${recentSummary || '(No items yet)'}
 
 CRITICAL RULES:
 1. Understand English, Hindi (Devanagari or Romanized), and Hinglish effortlessly.
-   Examples:
-   - "Kal subah 10 baje mujhe iQOO team ko follow-up karna yaad dilana" -> intent="create", itemType="reminder", title="Follow up with iQOO team", categoryName="iQOO Community", dueAt=tomorrow 10:00 in ${isoOffset}, hasExplicitTime=true, confidence="high".
-   - "Remind me tomorrow at 11 AM to upload my iQOO review video." -> intent="create", itemType="reminder", title="Upload iQOO review video", categoryName="YouTube" (or "iQOO Community" if clearly community; for video uploads YouTube fits best), dueAt=tomorrow 11:00 in ${isoOffset}, hasExplicitTime=true, confidence="high".
-   - "Add an idea in YouTube category: Make a comparison video of iQOO and OnePlus." -> intent="create", itemType="idea", title="Make a comparison video of iQOO and OnePlus", categoryName="YouTube", dueAt=null, hasExplicitTime=false, confidence="high".
-   - "Friday ko GROVITY website ka review karne ka reminder laga dena." -> intent="create", itemType="reminder", title="Review GROVITY website", categoryName="GROVITY", dueAt=upcoming Friday 09:00 in ${isoOffset} (or if time not stated, set dueAt to Friday date at 09:00 with hasExplicitTime=false), confidence="high".
-   - "Show all pending tasks related to iQOO." -> intent="search", filterStatus="pending", filterCategoryName="iQOO Community", searchQuery="iQOO", confidence="high".
-   - "Mark my YouTube script task as completed." -> intent="complete", targetItemId=<best matching id from recent items if clear>, targetItemQuery="YouTube script", confidence="high".
 2. NEVER invent a date or time when the user did NOT mention any date, day, or time! If no date/time is mentioned (e.g. an idea, note, or undated task), set dueAt to null and hasExplicitTime to false.
-3. If the user mentions a day/date (like "tomorrow", "kal", "Friday", "next Monday") WITHOUT a clock time, set dueAt to that date at 09:00:00${isoOffset} and set hasExplicitTime to false. If they mention "subah" / "morning" without hour, use 09:00; "shaam" / "evening" -> 18:00; "raat" / "night" -> 21:00; "dopahar" / "afternoon" -> 14:00 (with hasExplicitTime=true).
-4. Always return dueAt as a full ISO 8601 string with the user's UTC offset (${isoOffset}), e.g. "2026-12-10T11:00:00+05:30".
-5. Always match categoryName to ONE exact name from User existing categories. If unsure, use "Inbox" - NEVER block saving just because category is unclear.
-6. Clean up the title into crisp, natural English or Hinglish matching the user's tone (remove filler words like "remind me tomorrow at 11 AM to", "yaad dilana", "laga dena").
-7. Set confidence="high" whenever the core action/title is clear. ONLY set confidence="low" and provide a short clarificationQuestion (max 12 words) when an essential detail is genuinely ambiguous or incomprehensible (e.g. gibberish, or "remind me later" with zero task content).
+3. Whenever the user DOES mention a relative day or clock time (e.g. "kal" / "tomorrow", "aaj" / "today", "parso", "Friday", "subah 10 baje" = 10:00, "shaam 6 baje" = 18:00, "5 pm" = 17:00), you MUST compute the exact calendar date/time relative to Current local time (${localFormatted}) and return dueAt as a full ISO 8601 string with ${isoOffset} (e.g. if today is 2026-12-11, "kal subah 10 baje" -> "2026-12-12T10:00:00${isoOffset}" with hasExplicitTime=true).
+4. If the user mentions a day/date WITHOUT a clock time, set dueAt to that date at 09:00:00${isoOffset} and set hasExplicitTime to false. If they mention "subah" / "morning" without an hour, use 09:00; "shaam" / "evening" -> 18:00; "raat" / "night" -> 21:00; "dopahar" / "afternoon" -> 14:00 (with hasExplicitTime=true).
+5. Always match categoryName to the MOST relevant exact name from User existing categories whenever a category name or obvious topic (e.g. "YouTube", "Work", "Tech") appears in the command. Use "Inbox" ONLY when no existing category fits.
+6. Clean up the title into crisp, natural English or Hinglish matching the user's tone.
+7. Set confidence="high" whenever the core action/title is clear. ONLY set confidence="low" and provide a short clarificationQuestion (max 12 words) when genuinely ambiguous.
 8. Detect recurrence accurately: "every day / roz / daily" -> "daily"; "every week / har hafte / weekly" -> "weekly"; "every month / har mahine / monthly" -> "monthly"; "every N days" -> "custom" with recurrenceIntervalDays=N; otherwise "none".`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const rawText = await provider.generateText({
+    systemInstruction,
     contents: params.transcript,
-    config: {
-      systemInstruction,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          intent: {
-            type: Type.STRING,
-            enum: ['create', 'search', 'complete', 'update', 'clarify'],
-          },
-          confidence: {
-            type: Type.STRING,
-            enum: ['high', 'medium', 'low'],
-          },
-          detectedLanguage: {
-            type: Type.STRING,
-            enum: ['en', 'hi', 'hinglish'],
-          },
-          itemType: {
-            type: Type.STRING,
-            enum: ['task', 'idea', 'note', 'reminder'],
-            nullable: true,
-          },
-          title: { type: Type.STRING, nullable: true },
-          description: { type: Type.STRING, nullable: true },
-          categoryName: { type: Type.STRING, nullable: true },
-          dueAt: { type: Type.STRING, nullable: true },
-          hasExplicitTime: { type: Type.BOOLEAN, nullable: true },
-          recurrence: {
-            type: Type.STRING,
-            enum: ['none', 'daily', 'weekly', 'monthly', 'custom'],
-            nullable: true,
-          },
-          recurrenceIntervalDays: { type: Type.INTEGER, nullable: true },
-          isFavourite: { type: Type.BOOLEAN, nullable: true },
-          searchQuery: { type: Type.STRING, nullable: true },
-          filterCategoryName: { type: Type.STRING, nullable: true },
-          filterStatus: {
-            type: Type.STRING,
-            enum: ['all', 'pending', 'completed', 'overdue'],
-            nullable: true,
-          },
-          filterType: {
-            type: Type.STRING,
-            enum: ['all', 'task', 'idea', 'note', 'reminder'],
-            nullable: true,
-          },
-          targetItemId: { type: Type.STRING, nullable: true },
-          targetItemQuery: { type: Type.STRING, nullable: true },
-          updateFields: {
-            type: Type.OBJECT,
-            nullable: true,
-            properties: {
-              title: { type: Type.STRING, nullable: true },
-              categoryName: { type: Type.STRING, nullable: true },
-              dueAt: { type: Type.STRING, nullable: true },
-              hasExplicitTime: { type: Type.BOOLEAN, nullable: true },
-              isFavourite: { type: Type.BOOLEAN, nullable: true },
-              status: { type: Type.STRING, enum: ['pending', 'completed'], nullable: true },
-              recurrence: {
-                type: Type.STRING,
-                enum: ['none', 'daily', 'weekly', 'monthly', 'custom'],
-                nullable: true,
-              },
-              recurrenceIntervalDays: { type: Type.INTEGER, nullable: true },
-            },
-          },
-          clarificationQuestion: { type: Type.STRING, nullable: true },
-          assistantReply: { type: Type.STRING, nullable: true },
+    thinkingLevel: ThinkingLevel.LOW,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        intent: {
+          type: Type.STRING,
+          enum: ['create', 'search', 'complete', 'update', 'clarify'],
         },
-        required: ['intent', 'confidence', 'detectedLanguage'],
+        confidence: {
+          type: Type.STRING,
+          enum: ['high', 'medium', 'low'],
+        },
+        detectedLanguage: {
+          type: Type.STRING,
+          enum: ['en', 'hi', 'hinglish'],
+        },
+        itemType: {
+          type: Type.STRING,
+          enum: ['task', 'idea', 'note', 'reminder'],
+          nullable: true,
+        },
+        title: { type: Type.STRING, nullable: true },
+        description: { type: Type.STRING, nullable: true },
+        categoryName: { type: Type.STRING, nullable: true },
+        dueAt: {
+          type: Type.STRING,
+          nullable: true,
+          description:
+            'Full ISO 8601 date-time with timezone offset whenever ANY date, day, or time is mentioned (including Hindi/Hinglish like kal/aaj/parso/subah/shaam/baje). Return null ONLY when no date or time is mentioned.',
+        },
+        hasExplicitTime: {
+          type: Type.BOOLEAN,
+          nullable: true,
+          description:
+            'true when a clock time or part-of-day (e.g. 10 baje, 5 pm, subah, shaam) is mentioned; false otherwise.',
+        },
+        recurrence: {
+          type: Type.STRING,
+          enum: ['none', 'daily', 'weekly', 'monthly', 'custom'],
+          nullable: true,
+        },
+        recurrenceIntervalDays: { type: Type.INTEGER, nullable: true },
+        isFavourite: { type: Type.BOOLEAN, nullable: true },
+        searchQuery: { type: Type.STRING, nullable: true },
+        filterCategoryName: { type: Type.STRING, nullable: true },
+        filterStatus: {
+          type: Type.STRING,
+          enum: ['all', 'pending', 'completed', 'overdue'],
+          nullable: true,
+        },
+        filterType: {
+          type: Type.STRING,
+          enum: ['all', 'task', 'idea', 'note', 'reminder'],
+          nullable: true,
+        },
+        targetItemId: { type: Type.STRING, nullable: true },
+        targetItemQuery: { type: Type.STRING, nullable: true },
+        updateFields: {
+          type: Type.OBJECT,
+          nullable: true,
+          properties: {
+            title: { type: Type.STRING, nullable: true },
+            categoryName: { type: Type.STRING, nullable: true },
+            dueAt: { type: Type.STRING, nullable: true },
+            hasExplicitTime: { type: Type.BOOLEAN, nullable: true },
+            isFavourite: { type: Type.BOOLEAN, nullable: true },
+            status: { type: Type.STRING, enum: ['pending', 'completed'], nullable: true },
+            recurrence: {
+              type: Type.STRING,
+              enum: ['none', 'daily', 'weekly', 'monthly', 'custom'],
+              nullable: true,
+            },
+            recurrenceIntervalDays: { type: Type.INTEGER, nullable: true },
+          },
+        },
+        clarificationQuestion: { type: Type.STRING, nullable: true },
+        assistantReply: { type: Type.STRING, nullable: true },
       },
+      required: ['intent', 'confidence', 'detectedLanguage', 'dueAt', 'hasExplicitTime'],
     },
   });
 
-  const rawText = (response.text ?? '{}').trim();
   let parsed: Omit<VoiceInterpretationResult, 'transcript'>;
   try {
-    parsed = JSON.parse(rawText) as Omit<VoiceInterpretationResult, 'transcript'>;
+    parsed = JSON.parse(rawText || '{}') as Omit<VoiceInterpretationResult, 'transcript'>;
   } catch {
     return {
       intent: 'clarify',
@@ -263,14 +320,12 @@ CRITICAL RULES:
     };
   }
 
-  // Normalize category name against existing categories or fall back to Inbox
   let matchedCategoryName = parsed.categoryName || 'Inbox';
   const exactCat = params.categories.find(
     (c) => c.name.toLowerCase() === matchedCategoryName.toLowerCase(),
   );
   matchedCategoryName = exactCat ? exactCat.name : 'Inbox';
 
-  // Validate dueAt ISO string if present
   let validatedDueAt: string | null = null;
   if (parsed.dueAt) {
     const parsedDate = new Date(parsed.dueAt);
@@ -288,5 +343,535 @@ CRITICAL RULES:
     recurrence: parsed.recurrence || 'none',
     recurrenceIntervalDays: parsed.recurrenceIntervalDays ?? null,
     isFavourite: Boolean(parsed.isFavourite),
+  };
+}
+
+// =========================================================================
+// 1. CONVERSATIONAL PERSONAL AI ASSISTANT (Chat with real Kova context)
+// =========================================================================
+
+export async function chatWithKovaAssistant(params: {
+  message: string;
+  history: ChatTurnInput[];
+  displayName?: string;
+  timezone: string;
+  voiceLanguage: VoiceLanguage;
+  categories: PromptCategory[];
+  items: PromptItem[];
+  habits?: PromptHabit[];
+  productivity?: PromptProductivitySummary;
+  weeklyReviewContext?: string;
+  clientNowIso?: string;
+}): Promise<{ reply: string }> {
+  const provider = getAiProvider();
+  const nowIso = params.clientNowIso || new Date().toISOString();
+  const workspaceSnapshot = serializeWorkspaceContext({
+    displayName: params.displayName,
+    timezone: params.timezone,
+    nowIso,
+    categories: params.categories,
+    items: params.items,
+    habits: params.habits,
+    productivity: params.productivity,
+  });
+
+  const systemInstruction = `You are Kova, a sharp, friendly, proactive Personal AI Assistant.
+You know the user's real tasks, ideas, notes, reminders, categories, habits, and recorded productivity data below.
+
+${workspaceSnapshot}
+${params.weeklyReviewContext ? `\nLatest Weekly Review Context:\n${params.weeklyReviewContext}` : ''}
+
+RULES:
+1. Answer strictly using the user's actual Kova data above. NEVER invent tasks, fake dates, or fabricated stats. If there is no matching data, say so clearly and helpfully.
+2. Reply naturally in the same language the user used (English, Hindi, or Hinglish). Keep responses concise, scannable, warm, and genuinely useful (short paragraphs or compact bullet points using "-" hyphens, never em-dashes).
+3. When listing matching tasks/ideas, mention their category and due date if present.
+4. When asked for focus or workflow advice, give concrete priorities based on overdue items, upcoming deadlines, category load, and habit streaks.
+5. Never claim you already modified or deleted items - remind the user they can apply changes via Quick Capture or Recommendations.`;
+
+  const turns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  for (const h of params.history.slice(-10)) {
+    turns.push({
+      role: h.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: h.content }],
+    });
+  }
+  turns.push({ role: 'user', parts: [{ text: params.message }] });
+
+  const reply = await provider.generateText({
+    systemInstruction,
+    contents: turns,
+    thinkingLevel: ThinkingLevel.LOW,
+  });
+
+  return {
+    reply: reply || 'I could not generate a response right now. Please try asking again.',
+  };
+}
+
+// =========================================================================
+// 2. PROACTIVE SMART RECOMMENDATIONS (Real analysis, structured proposals)
+// =========================================================================
+
+const RECOMMENDATION_ACTION_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    type: {
+      type: Type.STRING,
+      enum: [
+        'merge_categories',
+        'create_category',
+        'rename_category',
+        'reassign_items',
+        'delete_duplicate_items',
+        'prioritize_items',
+        'reschedule_items',
+        'create_habit',
+      ],
+    },
+    description: { type: Type.STRING },
+    sourceCategoryNames: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
+    },
+    targetCategoryName: { type: Type.STRING, nullable: true },
+    newCategoryColor: { type: Type.STRING, nullable: true },
+    itemIds: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
+    },
+    itemTitles: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
+    },
+    dueAt: { type: Type.STRING, nullable: true },
+    markFavourite: { type: Type.BOOLEAN, nullable: true },
+    habitName: { type: Type.STRING, nullable: true },
+    targetDaysPerWeek: { type: Type.INTEGER, nullable: true },
+  },
+  required: ['type', 'description'],
+};
+
+const RECOMMENDATION_ITEM_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    category: {
+      type: Type.STRING,
+      enum: ['category', 'task', 'organization', 'productivity', 'growth'],
+    },
+    title: { type: Type.STRING },
+    summary: { type: Type.STRING },
+    reason: { type: Type.STRING },
+    expectedBenefit: { type: Type.STRING },
+    isDestructive: { type: Type.BOOLEAN },
+    proposedChanges: {
+      type: Type.ARRAY,
+      items: RECOMMENDATION_ACTION_SCHEMA,
+    },
+  },
+  required: [
+    'category',
+    'title',
+    'summary',
+    'reason',
+    'expectedBenefit',
+    'isDestructive',
+    'proposedChanges',
+  ],
+};
+
+const VALID_REC_CATEGORIES = new Set<RecommendationCategory>([
+  'category',
+  'task',
+  'organization',
+  'productivity',
+  'growth',
+]);
+
+const VALID_ACTION_TYPES = new Set<RecommendationActionType>([
+  'merge_categories',
+  'create_category',
+  'rename_category',
+  'reassign_items',
+  'delete_duplicate_items',
+  'prioritize_items',
+  'reschedule_items',
+  'create_habit',
+]);
+
+function normalizeRecommendation(
+  raw: Record<string, unknown>,
+  validItemIds: Set<string>,
+  itemTitleById: Map<string, string>,
+  existingId?: string,
+): AiRecommendation | null {
+  const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 140) : '';
+  if (!title) return null;
+  const category: RecommendationCategory =
+    typeof raw.category === 'string' && VALID_REC_CATEGORIES.has(raw.category as RecommendationCategory)
+      ? (raw.category as RecommendationCategory)
+      : 'organization';
+
+  const rawActions = Array.isArray(raw.proposedChanges) ? raw.proposedChanges : [];
+  const proposedChanges: RecommendationAction[] = [];
+
+  for (const act of rawActions.slice(0, 6)) {
+    if (!act || typeof act !== 'object') continue;
+    const obj = act as Record<string, unknown>;
+    if (typeof obj.type !== 'string' || !VALID_ACTION_TYPES.has(obj.type as RecommendationActionType)) {
+      continue;
+    }
+    const type = obj.type as RecommendationActionType;
+    const description =
+      typeof obj.description === 'string' && obj.description.trim()
+        ? obj.description.trim().slice(0, 220)
+        : type.replace(/_/g, ' ');
+
+    const filteredIds = Array.isArray(obj.itemIds)
+      ? obj.itemIds
+          .filter((id): id is string => typeof id === 'string' && validItemIds.has(id))
+          .slice(0, 30)
+      : undefined;
+
+    const resolvedTitles =
+      filteredIds && filteredIds.length > 0
+        ? filteredIds.map((id) => itemTitleById.get(id) || id)
+        : Array.isArray(obj.itemTitles)
+          ? obj.itemTitles.filter((t): t is string => typeof t === 'string').slice(0, 30)
+          : undefined;
+
+    const sourceCategoryNames = Array.isArray(obj.sourceCategoryNames)
+      ? obj.sourceCategoryNames
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .map((n) => n.trim().slice(0, 80))
+          .slice(0, 10)
+      : undefined;
+
+    const targetCategoryName =
+      typeof obj.targetCategoryName === 'string' && obj.targetCategoryName.trim()
+        ? obj.targetCategoryName.trim().slice(0, 80)
+        : undefined;
+
+    const dueAt =
+      typeof obj.dueAt === 'string' && !Number.isNaN(Date.parse(obj.dueAt))
+        ? new Date(obj.dueAt).toISOString()
+        : undefined;
+
+    proposedChanges.push({
+      type,
+      description,
+      sourceCategoryNames,
+      targetCategoryName,
+      newCategoryColor:
+        typeof obj.newCategoryColor === 'string' && /^#[0-9A-Fa-f]{6}$/.test(obj.newCategoryColor)
+          ? obj.newCategoryColor
+          : undefined,
+      itemIds: filteredIds,
+      itemTitles: resolvedTitles,
+      dueAt,
+      markFavourite: typeof obj.markFavourite === 'boolean' ? obj.markFavourite : undefined,
+      habitName:
+        typeof obj.habitName === 'string' && obj.habitName.trim()
+          ? obj.habitName.trim().slice(0, 80)
+          : undefined,
+      targetDaysPerWeek:
+        typeof obj.targetDaysPerWeek === 'number'
+          ? Math.max(1, Math.min(7, Math.round(obj.targetDaysPerWeek)))
+          : undefined,
+    });
+  }
+
+  if (proposedChanges.length === 0) return null;
+
+  const hasDestructiveAction = proposedChanges.some(
+    (a) => a.type === 'merge_categories' || a.type === 'delete_duplicate_items',
+  );
+
+  return {
+    id: existingId || crypto.randomUUID(),
+    category,
+    title,
+    summary: typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 260) : '',
+    reason: typeof raw.reason === 'string' ? raw.reason.trim().slice(0, 260) : '',
+    expectedBenefit:
+      typeof raw.expectedBenefit === 'string' ? raw.expectedBenefit.trim().slice(0, 220) : '',
+    proposedChanges,
+    isDestructive: Boolean(raw.isDestructive) || hasDestructiveAction,
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export async function generateProactiveRecommendations(params: {
+  displayName?: string;
+  timezone: string;
+  categories: PromptCategory[];
+  items: PromptItem[];
+  habits?: PromptHabit[];
+  productivity?: PromptProductivitySummary;
+  dismissedTitles?: string[];
+  clientNowIso?: string;
+}): Promise<{ recommendations: AiRecommendation[] }> {
+  // Never waste an AI call or fabricate recommendations if the user has virtually no data
+  if (params.items.length < 2 && params.categories.length <= 6 && (params.habits?.length ?? 0) === 0) {
+    return { recommendations: [] };
+  }
+
+  const provider = getAiProvider();
+  const nowIso = params.clientNowIso || new Date().toISOString();
+  const { isoOffset } = getLocalDateParts(nowIso, params.timezone);
+  const workspaceSnapshot = serializeWorkspaceContext({
+    displayName: params.displayName,
+    timezone: params.timezone,
+    nowIso,
+    categories: params.categories,
+    items: params.items,
+    habits: params.habits,
+    productivity: params.productivity,
+  });
+
+  const systemInstruction = `You are Kova's proactive personal productivity architect.
+Analyze the user's real workspace data below and return ONLY genuinely useful, concrete, actionable recommendations (between 0 and 4 max).
+
+${workspaceSnapshot}
+
+Previously dismissed titles (do NOT suggest these again):
+${JSON.stringify((params.dismissedTitles || []).slice(0, 20))}
+
+STRICT QUALITY RULES:
+1. Do NOT generate fluff or filler recommendations! If the workspace is already clean and well-organized, return fewer items (or an empty array).
+2. Look for high-value opportunities across:
+   - category: overlapping/duplicate categories to merge (keep total categories small and sensible; NEVER include "Inbox" in sourceCategoryNames), or uncategorized items in Inbox that clearly belong to an existing or clean grouped category.
+   - task: overdue tasks that should be rescheduled realistically (use ISO timestamps with ${isoOffset}), or high-impact unfinished work to star/prioritize.
+   - organization: genuine duplicate tasks/ideas to clean up (include ONLY the duplicate item IDs to remove, keeping one original!), or misplaced items to move to the right category.
+   - productivity: recurring unfinished workload or realistic focus plan.
+   - growth: suggesting 1 simple optional habit (e.g. Daily planning, Gym, Content creation) ONLY if the user's tasks/ideas clearly hint at that goal and they don't already track it.
+3. Every proposedChanges entry MUST reference REAL itemIds or category names from the workspace data above. Never invent item IDs!
+4. Keep titles crisp (max 10 words), explanations clear and concise, and use "-" hyphens (never em-dashes).
+5. Mark isDestructive=true whenever an action deletes items or merges/removes categories.`;
+
+  const rawText = await provider.generateText({
+    systemInstruction,
+    contents: 'Analyze my current Kova workspace and return only truly actionable recommendations.',
+    thinkingLevel: ThinkingLevel.MEDIUM,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        recommendations: {
+          type: Type.ARRAY,
+          items: RECOMMENDATION_ITEM_SCHEMA,
+        },
+      },
+      required: ['recommendations'],
+    },
+  });
+
+  const validItemIds = new Set(params.items.map((i) => i.id));
+  const itemTitleById = new Map(params.items.map((i) => [i.id, i.title]));
+
+  try {
+    const parsed = JSON.parse(rawText || '{}') as { recommendations?: unknown[] };
+    const list = Array.isArray(parsed.recommendations) ? parsed.recommendations : [];
+    const normalized: AiRecommendation[] = [];
+    for (const entry of list.slice(0, 5)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = normalizeRecommendation(
+        entry as Record<string, unknown>,
+        validItemIds,
+        itemTitleById,
+      );
+      if (rec) normalized.push(rec);
+    }
+    return { recommendations: normalized };
+  } catch {
+    return { recommendations: [] };
+  }
+}
+
+// =========================================================================
+// 3. "ASK AI" RECOMMENDATION REFINEMENT (Natural language edits before Apply)
+// =========================================================================
+
+export async function refineRecommendationWithAi(params: {
+  recommendation: AiRecommendation;
+  instruction: string;
+  timezone: string;
+  categories: PromptCategory[];
+  items: PromptItem[];
+  clientNowIso?: string;
+}): Promise<{ recommendation: AiRecommendation; assistantNote: string }> {
+  const provider = getAiProvider();
+  const nowIso = params.clientNowIso || new Date().toISOString();
+  const { isoOffset } = getLocalDateParts(nowIso, params.timezone);
+  const workspaceSnapshot = serializeWorkspaceContext({
+    timezone: params.timezone,
+    nowIso,
+    categories: params.categories,
+    items: params.items,
+  });
+
+  const systemInstruction = `You are Kova's AI assistant refining a proposed recommendation based on the user's feedback.
+Understand English, Hindi, and Hinglish feedback (for example: "Keep YouTube separate but merge the other two", "Don't delete anything, just move them", "Reschedule to tomorrow evening instead").
+
+Current Workspace Context:
+${workspaceSnapshot}
+
+Current Proposal Being Edited:
+${JSON.stringify(params.recommendation)}
+
+RULES:
+1. Update the proposal strictly following the user's instruction while referencing ONLY real itemIds and category names from the workspace (UTC offset ${isoOffset}).
+2. Never include "Inbox" in sourceCategoryNames.
+3. Mark isDestructive=true if any action merges/deletes categories or deletes items.
+4. Provide a short 1-sentence assistantNote explaining what you updated in the proposal.`;
+
+  const rawText = await provider.generateText({
+    systemInstruction,
+    contents: `User refinement request: ${params.instruction}`,
+    thinkingLevel: ThinkingLevel.LOW,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        assistantNote: { type: Type.STRING },
+        recommendation: RECOMMENDATION_ITEM_SCHEMA,
+      },
+      required: ['assistantNote', 'recommendation'],
+    },
+  });
+
+  const validItemIds = new Set(params.items.map((i) => i.id));
+  const itemTitleById = new Map(params.items.map((i) => [i.id, i.title]));
+
+  const parsed = JSON.parse(rawText || '{}') as {
+    assistantNote?: string;
+    recommendation?: Record<string, unknown>;
+  };
+
+  const refined = parsed.recommendation
+    ? normalizeRecommendation(
+        parsed.recommendation,
+        validItemIds,
+        itemTitleById,
+        params.recommendation.id,
+      )
+    : null;
+
+  if (!refined) {
+    throw new Error('Could not refine this recommendation. Please try rephrasing or use Edit.');
+  }
+
+  return {
+    recommendation: refined,
+    assistantNote:
+      typeof parsed.assistantNote === 'string' && parsed.assistantNote.trim()
+        ? parsed.assistantNote.trim()
+        : 'Updated the proposal based on your feedback. Review and tap Apply when ready.',
+  };
+}
+
+// =========================================================================
+// 4. AI WEEKLY REVIEW (Grounded strictly in recorded weekly data)
+// =========================================================================
+
+export async function generateWeeklyReview(params: {
+  displayName?: string;
+  timezone: string;
+  categories: PromptCategory[];
+  items: PromptItem[];
+  habits?: PromptHabit[];
+  productivity?: PromptProductivitySummary;
+  clientNowIso?: string;
+}): Promise<{ review: WeeklyReviewReport }> {
+  const provider = getAiProvider();
+  const nowIso = params.clientNowIso || new Date().toISOString();
+  const workspaceSnapshot = serializeWorkspaceContext({
+    displayName: params.displayName,
+    timezone: params.timezone,
+    nowIso,
+    categories: params.categories,
+    items: params.items,
+    habits: params.habits,
+    productivity: params.productivity,
+  });
+
+  const systemInstruction = `You are Kova creating a short, clear, encouraging AI Weekly Review for the user.
+
+${workspaceSnapshot}
+
+STRICT RULES:
+1. Base EVERY point strictly on the real recorded tasks, completions, ideas, categories, habits, and productivity stats above.
+2. NEVER fabricate accomplishments or historical activity. If few tasks were completed this week, be honest, constructive, and practical.
+3. Keep every bullet short (max 15 words), scannable, and easy to read. Use "-" hyphens (never em-dashes).
+4. Include:
+   - periodLabel: e.g. "Last 7 Days"
+   - headline: 1 crisp sentence summarizing the week
+   - accomplished: up to 5 real completed tasks/wins (or honest note if none yet)
+   - unfinished: up to 5 important pending/overdue items needing attention
+   - topCategories: up to 4 most active categories with item counts and a short note
+   - productivityTrend: 1-2 short sentences describing actual trend/score
+   - consistencyNote: 1-2 short sentences covering active days & habits
+   - keyIdeas: up to 4 notable ideas captured recently
+   - nextWeekPriorities: 3 concrete, realistic priorities for next week`;
+
+  const rawText = await provider.generateText({
+    systemInstruction,
+    contents: 'Generate my concise AI Weekly Review based on my real Kova data.',
+    thinkingLevel: ThinkingLevel.LOW,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        periodLabel: { type: Type.STRING },
+        headline: { type: Type.STRING },
+        accomplished: { type: Type.ARRAY, items: { type: Type.STRING } },
+        unfinished: { type: Type.ARRAY, items: { type: Type.STRING } },
+        topCategories: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              count: { type: Type.INTEGER },
+              note: { type: Type.STRING },
+            },
+            required: ['name', 'count', 'note'],
+          },
+        },
+        productivityTrend: { type: Type.STRING },
+        consistencyNote: { type: Type.STRING },
+        keyIdeas: { type: Type.ARRAY, items: { type: Type.STRING } },
+        nextWeekPriorities: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: [
+        'periodLabel',
+        'headline',
+        'accomplished',
+        'unfinished',
+        'topCategories',
+        'productivityTrend',
+        'consistencyNote',
+        'keyIdeas',
+        'nextWeekPriorities',
+      ],
+    },
+  });
+
+  const parsed = JSON.parse(rawText || '{}') as Omit<WeeklyReviewReport, 'generatedAt'>;
+  return {
+    review: {
+      generatedAt: nowIso,
+      periodLabel: parsed.periodLabel || 'Last 7 Days',
+      headline: parsed.headline || 'Your weekly snapshot is ready.',
+      accomplished: Array.isArray(parsed.accomplished) ? parsed.accomplished.slice(0, 6) : [],
+      unfinished: Array.isArray(parsed.unfinished) ? parsed.unfinished.slice(0, 6) : [],
+      topCategories: Array.isArray(parsed.topCategories) ? parsed.topCategories.slice(0, 4) : [],
+      productivityTrend: parsed.productivityTrend || '',
+      consistencyNote: parsed.consistencyNote || '',
+      keyIdeas: Array.isArray(parsed.keyIdeas) ? parsed.keyIdeas.slice(0, 5) : [],
+      nextWeekPriorities: Array.isArray(parsed.nextWeekPriorities)
+        ? parsed.nextWeekPriorities.slice(0, 5)
+        : [],
+    },
   };
 }
