@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import type { IncomingMessage } from 'http';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -13,7 +14,12 @@ import {
   type PromptItem,
   type PromptProductivitySummary,
 } from './ai.ts';
-import { AiServiceError } from './aiProvider.ts';
+import {
+  AiServiceError,
+  GEMINI_TEXT_MODEL,
+  GEMINI_TRANSCRIBE_MODEL,
+  type AiErrorSource,
+} from './aiProvider.ts';
 import type {
   AiRecommendation,
   ItemStatus,
@@ -101,16 +107,20 @@ function firstNonEmptyEnv(...values: Array<string | undefined>): string {
   return '';
 }
 
-function getServerSupabaseClient(): SupabaseClient {
+let cachedSupabaseHost = '';
+
+function getServerSupabaseClient(): { client: SupabaseClient; host: string } {
+  // Match the frontend's exact VITE_* precedence first so backend JWT validation
+  // always targets the exact same Supabase project as the browser client.
   const url = firstNonEmptyEnv(
     process.env.VITE_SUPABASE_URL,
-    process.env.SUPABASE_URL,
     process.env.VITE_SUPABASE_PROJECT_URL,
+    process.env.SUPABASE_URL,
   );
   const key = firstNonEmptyEnv(
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
-    process.env.SUPABASE_PUBLISHABLE_KEY,
     process.env.VITE_SUPABASE_ANON_KEY,
+    process.env.SUPABASE_PUBLISHABLE_KEY,
     process.env.SUPABASE_ANON_KEY,
   );
 
@@ -123,11 +133,16 @@ function getServerSupabaseClient(): SupabaseClient {
   const sig = `${url}|${key}`;
   if (!cachedServerSupabase || cachedSupabaseKeySignature !== sig) {
     cachedSupabaseKeySignature = sig;
+    try {
+      cachedSupabaseHost = new URL(url).host;
+    } catch {
+      cachedSupabaseHost = 'invalid-url';
+    }
     cachedServerSupabase = createClient(url, key, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
   }
-  return cachedServerSupabase;
+  return { client: cachedServerSupabase, host: cachedSupabaseHost };
 }
 
 function sendJson(res: ApiResponse, statusCode: number, payload: unknown): void {
@@ -151,9 +166,26 @@ function applySecurityHeaders(res: ApiResponse, isPrivate: boolean): void {
 }
 
 function getHeaderString(req: ApiRequest, name: string): string | undefined {
-  const raw = req.headers[name.toLowerCase()] ?? req.headers[name];
-  if (Array.isArray(raw)) return raw[0];
-  return typeof raw === 'string' ? raw : undefined;
+  const headers = req.headers as
+    | Record<string, string | string[] | undefined>
+    | { get?: (key: string) => string | null }
+    | undefined;
+  if (!headers) return undefined;
+  if (typeof headers.get === 'function') {
+    return headers.get(name) ?? undefined;
+  }
+  const target = name.toLowerCase();
+  const record = headers as Record<string, string | string[] | undefined>;
+  const direct = record[target];
+  if (direct !== undefined) {
+    return Array.isArray(direct) ? direct[0] : typeof direct === 'string' ? direct : undefined;
+  }
+  for (const [k, v] of Object.entries(record)) {
+    if (k.toLowerCase() === target) {
+      return Array.isArray(v) ? v[0] : typeof v === 'string' ? v : undefined;
+    }
+  }
+  return undefined;
 }
 
 function checkAiRateLimit(userId: string): { allowed: boolean; retryAfterSec: number } {
@@ -180,9 +212,31 @@ function checkAiRateLimit(userId: string): { allowed: boolean; retryAfterSec: nu
 
 class BodyReadError extends Error {
   readonly statusCode: number;
-  constructor(statusCode: number, message: string) {
+  readonly code: string;
+  constructor(statusCode: number, code: string, message: string) {
     super(message);
     this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+function parseJsonObjectString(raw: string, maxBytes: number): Record<string, unknown> {
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    throw new BodyReadError(413, 'PAYLOAD_TOO_LARGE', 'Request payload is too large.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new BodyReadError(400, 'INVALID_BODY_TYPE', 'Request body must be a JSON object.');
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof BodyReadError) throw err;
+    throw new BodyReadError(400, 'INVALID_JSON', 'Invalid JSON request body.');
   }
 }
 
@@ -194,35 +248,29 @@ async function readJsonBody(
   if (contentLengthHeader) {
     const declaredBytes = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
-      throw new BodyReadError(413, 'Request payload is too large.');
+      throw new BodyReadError(413, 'PAYLOAD_TOO_LARGE', 'Request payload is too large.');
     }
   }
 
-  // Already parsed by Express json() or Vercel Node runtime
+  // Already parsed or buffered by Express json() or Vercel Node runtime
   if (req.body !== undefined) {
+    if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > maxBytes) {
+        throw new BodyReadError(413, 'PAYLOAD_TOO_LARGE', 'Request payload is too large.');
+      }
+      return parseJsonObjectString(req.body.toString('utf8'), maxBytes);
+    }
     if (typeof req.body === 'string') {
-      if (Buffer.byteLength(req.body, 'utf8') > maxBytes) {
-        throw new BodyReadError(413, 'Request payload is too large.');
-      }
-      try {
-        const parsed = JSON.parse(req.body) as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new BodyReadError(400, 'Request body must be a JSON object.');
-        }
-        return parsed as Record<string, unknown>;
-      } catch (err) {
-        if (err instanceof BodyReadError) throw err;
-        throw new BodyReadError(400, 'Invalid JSON request body.');
-      }
+      return parseJsonObjectString(req.body, maxBytes);
     }
     if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
       const approxBytes = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
       if (approxBytes > maxBytes) {
-        throw new BodyReadError(413, 'Request payload is too large.');
+        throw new BodyReadError(413, 'PAYLOAD_TOO_LARGE', 'Request payload is too large.');
       }
       return req.body as Record<string, unknown>;
     }
-    throw new BodyReadError(400, 'Request body must be a JSON object.');
+    throw new BodyReadError(400, 'INVALID_BODY_TYPE', 'Request body must be a JSON object.');
   }
 
   // Fallback raw stream reader for serverless runtimes without pre-parsed body
@@ -234,44 +282,104 @@ async function readJsonBody(
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
-        reject(new BodyReadError(413, 'Request payload is too large.'));
+        reject(new BodyReadError(413, 'PAYLOAD_TOO_LARGE', 'Request payload is too large.'));
         return;
       }
       chunks.push(buf);
     });
     req.on('end', () => resolve());
-    req.on('error', () => reject(new BodyReadError(400, 'Failed to read request body.')));
+    req.on('error', () =>
+      reject(new BodyReadError(400, 'BODY_READ_FAILED', 'Failed to read request body.')),
+    );
   });
 
   if (chunks.length === 0) {
     return {};
   }
 
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
-  if (!raw) return {};
+  return parseJsonObjectString(Buffer.concat(chunks).toString('utf8'), maxBytes);
+}
 
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new BodyReadError(400, 'Request body must be a JSON object.');
-    }
-    return parsed as Record<string, unknown>;
-  } catch (err) {
-    if (err instanceof BodyReadError) throw err;
-    throw new BodyReadError(400, 'Invalid JSON request body.');
+const MAX_ACCESS_TOKEN_LENGTH = 32_768;
+const JWT_STRUCTURE_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+function resolveRequestId(req: ApiRequest): string {
+  const incoming =
+    getHeaderString(req, 'x-vercel-id') || getHeaderString(req, 'x-request-id') || '';
+  const cleaned = incoming.replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 48);
+  return cleaned || `req_${randomUUID().slice(0, 12)}`;
+}
+
+function sendApiError(
+  res: ApiResponse,
+  params: {
+    requestId: string;
+    endpoint: string;
+    statusCode: number;
+    source: AiErrorSource;
+    code: string;
+    userMessage: string;
+    model?: string | null;
+    logMessage?: string;
+    extra?: Record<string, string | number | boolean | null>;
+  },
+): void {
+  const diagnostic = {
+    requestId: params.requestId,
+    endpoint: params.endpoint,
+    status: params.statusCode,
+    source: params.source,
+    model: params.model ?? null,
+    code: params.code,
+    message: params.logMessage || params.userMessage,
+    ...(params.extra ?? {}),
+  };
+
+  if (params.statusCode >= 500) {
+    console.error('[Kova AI Error]', diagnostic);
+  } else {
+    console.warn('[Kova AI Error]', diagnostic);
   }
+
+  sendJson(res, params.statusCode, {
+    error: params.userMessage,
+    code: params.code,
+    source: params.source,
+    requestId: params.requestId,
+    ...(params.model ? { model: params.model } : {}),
+  });
+}
+
+interface GuardedContext {
+  userId: string;
+  body: Record<string, unknown>;
+  requestId: string;
+  endpoint: string;
+  model: string;
 }
 
 async function authenticateAndGuard(
   req: ApiRequest,
   res: ApiResponse,
   maxBodyBytes: number,
-): Promise<{ userId: string; body: Record<string, unknown> } | null> {
+  endpoint: string,
+  model: string,
+): Promise<GuardedContext | null> {
   applySecurityHeaders(res, true);
+  const requestId = resolveRequestId(req);
+  res.setHeader('X-Request-Id', requestId);
 
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
-    sendJson(res, 405, { error: 'Method not allowed. Use POST.' });
+    sendApiError(res, {
+      requestId,
+      endpoint,
+      statusCode: 405,
+      source: 'request_validation',
+      code: 'METHOD_NOT_ALLOWED',
+      userMessage: 'Method not allowed. Use POST.',
+      model,
+    });
     return null;
   }
 
@@ -279,26 +387,67 @@ async function authenticateAndGuard(
   if (contentLengthHeader) {
     const declaredBytes = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declaredBytes) && declaredBytes > maxBodyBytes) {
-      sendJson(res, 413, { error: 'Request payload is too large.' });
+      sendApiError(res, {
+        requestId,
+        endpoint,
+        statusCode: 413,
+        source: 'request_validation',
+        code: 'PAYLOAD_TOO_LARGE',
+        userMessage: 'Request payload is too large.',
+        model,
+        extra: { declaredBytes, maxBodyBytes },
+      });
       return null;
     }
   }
 
   const authHeader = getHeaderString(req, 'authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    sendJson(res, 401, { error: 'Authentication required.' });
+  const hasAuthHeader = Boolean(authHeader && authHeader.trim().length > 0);
+  const bearerMatch = authHeader?.match(/^Bearer\s+(.+)$/i);
+
+  console.info('[Kova AI Auth] Incoming request', {
+    requestId,
+    endpoint,
+    hasAuthHeader,
+    hasBearerPrefix: Boolean(bearerMatch),
+  });
+
+  if (!bearerMatch) {
+    sendApiError(res, {
+      requestId,
+      endpoint,
+      statusCode: 401,
+      source: 'supabase',
+      code: 'MISSING_AUTH_HEADER',
+      userMessage: 'Authentication required.',
+      model,
+      extra: { hasAuthHeader },
+    });
     return null;
   }
 
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token || token.length > 4096) {
-    sendJson(res, 401, { error: 'Missing or invalid access token.' });
+  const token = bearerMatch[1].trim();
+  if (!token || token.length > MAX_ACCESS_TOKEN_LENGTH || !JWT_STRUCTURE_PATTERN.test(token)) {
+    sendApiError(res, {
+      requestId,
+      endpoint,
+      statusCode: 401,
+      source: 'supabase',
+      code: 'MALFORMED_ACCESS_TOKEN',
+      userMessage: 'Missing or invalid access token.',
+      model,
+      extra: {
+        hasAuthHeader: true,
+        tokenLength: token.length,
+        jwtSegments: token ? token.split('.').length : 0,
+      },
+    });
     return null;
   }
 
   let userId: string;
   try {
-    const supabase = getServerSupabaseClient();
+    const { client: supabase, host: supabaseHost } = getServerSupabaseClient();
     const authResult = await Promise.race([
       supabase.auth.getUser(token),
       new Promise<never>((_, reject) =>
@@ -307,48 +456,126 @@ async function authenticateAndGuard(
     ]);
 
     if (authResult.error || !authResult.data?.user?.id) {
-      sendJson(res, 401, { error: 'Invalid or expired Supabase session.' });
+      sendApiError(res, {
+        requestId,
+        endpoint,
+        statusCode: 401,
+        source: 'supabase',
+        code: authResult.error?.code || 'INVALID_SESSION',
+        userMessage: 'Invalid or expired Supabase session.',
+        model,
+        logMessage: authResult.error?.message || 'Supabase getUser rejected access token',
+        extra: {
+          supabaseHost,
+          tokenLength: token.length,
+          supabaseStatus: authResult.error?.status ?? null,
+        },
+      });
       return null;
     }
     userId = authResult.data.user.id;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unknown error';
     if (msg.includes('not configured')) {
-      console.error('Server Supabase configuration missing:', msg);
-      sendJson(res, 503, { error: 'Authentication service is not configured on the server.' });
+      sendApiError(res, {
+        requestId,
+        endpoint,
+        statusCode: 503,
+        source: 'server',
+        code: 'SUPABASE_NOT_CONFIGURED',
+        userMessage: 'Authentication service is not configured on the server.',
+        model,
+        logMessage: msg,
+      });
       return null;
     }
-    console.error('Supabase JWT verification failed:', msg);
-    sendJson(res, 401, { error: 'Authentication verification failed.' });
+    sendApiError(res, {
+      requestId,
+      endpoint,
+      statusCode: 401,
+      source: 'supabase',
+      code: 'AUTH_VERIFICATION_FAILED',
+      userMessage: 'Authentication verification failed.',
+      model,
+      logMessage: msg,
+    });
     return null;
   }
 
   const rate = checkAiRateLimit(userId);
   if (!rate.allowed) {
     res.setHeader('Retry-After', String(rate.retryAfterSec));
-    sendJson(res, 429, { error: 'Too many AI requests. Please wait a moment and try again.' });
+    sendApiError(res, {
+      requestId,
+      endpoint,
+      statusCode: 429,
+      source: 'request_validation',
+      code: 'RATE_LIMIT_EXCEEDED',
+      userMessage: 'Too many AI requests. Please wait a moment and try again.',
+      model,
+      extra: { retryAfterSec: rate.retryAfterSec },
+    });
     return null;
   }
 
   try {
     const body = await readJsonBody(req, maxBodyBytes);
-    return { userId, body };
+    return { userId, body, requestId, endpoint, model };
   } catch (err) {
     if (err instanceof BodyReadError) {
-      sendJson(res, err.statusCode, { error: err.message });
+      sendApiError(res, {
+        requestId,
+        endpoint,
+        statusCode: err.statusCode,
+        source: 'request_validation',
+        code: err.code,
+        userMessage: err.message,
+        model,
+      });
       return null;
     }
-    sendJson(res, 400, { error: 'Invalid request body.' });
+    sendApiError(res, {
+      requestId,
+      endpoint,
+      statusCode: 400,
+      source: 'request_validation',
+      code: 'INVALID_BODY',
+      userMessage: 'Invalid request body.',
+      model,
+    });
     return null;
   }
 }
 
-function respondAiError(res: ApiResponse, err: unknown, fallback: string): void {
+function respondAiError(
+  res: ApiResponse,
+  ctx: Pick<GuardedContext, 'requestId' | 'endpoint' | 'model'>,
+  err: unknown,
+  fallback: string,
+): void {
   if (err instanceof AiServiceError) {
-    sendJson(res, err.statusCode, { error: err.userMessage });
+    sendApiError(res, {
+      requestId: ctx.requestId,
+      endpoint: ctx.endpoint,
+      statusCode: err.statusCode,
+      source: err.source,
+      code: err.providerCode,
+      userMessage: err.userMessage,
+      model: err.model ?? ctx.model,
+      logMessage: err.sanitizedProviderMessage,
+    });
     return;
   }
-  sendJson(res, 500, { error: fallback });
+  sendApiError(res, {
+    requestId: ctx.requestId,
+    endpoint: ctx.endpoint,
+    statusCode: 500,
+    source: 'server',
+    code: 'UNEXPECTED_ERROR',
+    userMessage: fallback,
+    model: ctx.model,
+    logMessage: err instanceof Error ? err.message.slice(0, 200) : 'Unknown error',
+  });
 }
 
 function sanitizeTimezone(raw: unknown): string {
@@ -567,7 +794,13 @@ export async function handleHealth(req: ApiRequest, res: ApiResponse): Promise<v
 }
 
 export async function handleAiTranscribe(req: ApiRequest, res: ApiResponse): Promise<void> {
-  const ctx = await authenticateAndGuard(req, res, MAX_AUDIO_BODY_BYTES);
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_AUDIO_BODY_BYTES,
+    '/api/ai/transcribe',
+    GEMINI_TRANSCRIBE_MODEL,
+  );
   if (!ctx) return;
 
   try {
@@ -578,9 +811,19 @@ export async function handleAiTranscribe(req: ApiRequest, res: ApiResponse): Pro
       audioBase64.length > MAX_AUDIO_BASE64_LENGTH ||
       !BASE64_PATTERN.test(audioBase64)
     ) {
-      sendJson(res, 400, {
-        error:
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'INVALID_AUDIO_PAYLOAD',
+        userMessage:
           'Audio recording is invalid, empty, or exceeds the 3.6 MB limit. Please record a shorter clip and try again.',
+        model: ctx.model,
+        extra: {
+          hasAudioBase64: typeof audioBase64 === 'string',
+          audioLength: typeof audioBase64 === 'string' ? audioBase64.length : 0,
+        },
       });
       return;
     }
@@ -593,19 +836,32 @@ export async function handleAiTranscribe(req: ApiRequest, res: ApiResponse): Pro
     const transcript = await transcribeMultilingualAudio(audioBase64, safeMime, lang);
     sendJson(res, 200, { transcript });
   } catch (err: unknown) {
-    console.error('Audio transcription error:', err instanceof Error ? err.message : 'Unknown error');
-    respondAiError(res, err, 'Unable to transcribe audio right now. Please try again.');
+    respondAiError(res, ctx, err, 'Unable to transcribe audio right now. Please try again.');
   }
 }
 
 export async function handleAiInterpret(req: ApiRequest, res: ApiResponse): Promise<void> {
-  const ctx = await authenticateAndGuard(req, res, MAX_TEXT_BODY_BYTES);
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_TEXT_BODY_BYTES,
+    '/api/ai/interpret',
+    GEMINI_TEXT_MODEL,
+  );
   if (!ctx) return;
 
   try {
     const { transcript, clientNowIso, timezone, voiceLanguage, categories, recentItems } = ctx.body;
     if (typeof transcript !== 'string' || !transcript.trim()) {
-      sendJson(res, 400, { error: 'No command text provided.' });
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'MISSING_TRANSCRIPT',
+        userMessage: 'No command text provided.',
+        model: ctx.model,
+      });
       return;
     }
 
@@ -620,9 +876,9 @@ export async function handleAiInterpret(req: ApiRequest, res: ApiResponse): Prom
 
     sendJson(res, 200, { interpretation });
   } catch (err: unknown) {
-    console.error('AI interpret error:', err instanceof Error ? err.message : 'Unknown error');
     respondAiError(
       res,
+      ctx,
       err,
       'Could not interpret your command right now. Please try again or save manually.',
     );
@@ -630,13 +886,27 @@ export async function handleAiInterpret(req: ApiRequest, res: ApiResponse): Prom
 }
 
 export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<void> {
-  const ctx = await authenticateAndGuard(req, res, MAX_TEXT_BODY_BYTES);
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_TEXT_BODY_BYTES,
+    '/api/ai/chat',
+    GEMINI_TEXT_MODEL,
+  );
   if (!ctx) return;
 
   try {
     const body = ctx.body;
     if (typeof body.message !== 'string' || !body.message.trim()) {
-      sendJson(res, 400, { error: 'Please enter a message for Kova.' });
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'MISSING_MESSAGE',
+        userMessage: 'Please enter a message for Kova.',
+        model: ctx.model,
+      });
       return;
     }
 
@@ -660,13 +930,18 @@ export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<v
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
-    console.error('AI chat error:', err instanceof Error ? err.message : 'Unknown error');
-    respondAiError(res, err, 'Kova AI could not reply right now. Please try again.');
+    respondAiError(res, ctx, err, 'Kova AI could not reply right now. Please try again.');
   }
 }
 
 export async function handleAiRecommendations(req: ApiRequest, res: ApiResponse): Promise<void> {
-  const ctx = await authenticateAndGuard(req, res, MAX_TEXT_BODY_BYTES);
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_TEXT_BODY_BYTES,
+    '/api/ai/recommendations',
+    GEMINI_TEXT_MODEL,
+  );
   if (!ctx) return;
 
   try {
@@ -692,11 +967,7 @@ export async function handleAiRecommendations(req: ApiRequest, res: ApiResponse)
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
-    console.error(
-      'AI recommendations error:',
-      err instanceof Error ? err.message : 'Unknown error',
-    );
-    respondAiError(res, err, 'Could not analyze recommendations right now. Please try again.');
+    respondAiError(res, ctx, err, 'Could not analyze recommendations right now. Please try again.');
   }
 }
 
@@ -704,17 +975,39 @@ export async function handleAiRecommendationsRefine(
   req: ApiRequest,
   res: ApiResponse,
 ): Promise<void> {
-  const ctx = await authenticateAndGuard(req, res, MAX_TEXT_BODY_BYTES);
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_TEXT_BODY_BYTES,
+    '/api/ai/recommendations/refine',
+    GEMINI_TEXT_MODEL,
+  );
   if (!ctx) return;
 
   try {
     const body = ctx.body;
     if (typeof body.instruction !== 'string' || !body.instruction.trim()) {
-      sendJson(res, 400, { error: 'Please tell Kova what you would like to change.' });
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'MISSING_INSTRUCTION',
+        userMessage: 'Please tell Kova what you would like to change.',
+        model: ctx.model,
+      });
       return;
     }
     if (!body.recommendation || typeof body.recommendation !== 'object') {
-      sendJson(res, 400, { error: 'Missing recommendation to refine.' });
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'MISSING_RECOMMENDATION',
+        userMessage: 'Missing recommendation to refine.',
+        model: ctx.model,
+      });
       return;
     }
 
@@ -750,7 +1043,15 @@ export async function handleAiRecommendationsRefine(
     };
 
     if (!safeRec.title) {
-      sendJson(res, 400, { error: 'Recommendation title is required.' });
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'MISSING_RECOMMENDATION_TITLE',
+        userMessage: 'Recommendation title is required.',
+        model: ctx.model,
+      });
       return;
     }
 
@@ -765,16 +1066,18 @@ export async function handleAiRecommendationsRefine(
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
-    console.error(
-      'AI recommendation refine error:',
-      err instanceof Error ? err.message : 'Unknown error',
-    );
-    respondAiError(res, err, 'Could not refine this recommendation right now.');
+    respondAiError(res, ctx, err, 'Could not refine this recommendation right now.');
   }
 }
 
 export async function handleAiWeeklyReview(req: ApiRequest, res: ApiResponse): Promise<void> {
-  const ctx = await authenticateAndGuard(req, res, MAX_TEXT_BODY_BYTES);
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_TEXT_BODY_BYTES,
+    '/api/ai/weekly-review',
+    GEMINI_TEXT_MODEL,
+  );
   if (!ctx) return;
 
   try {
@@ -792,10 +1095,6 @@ export async function handleAiWeeklyReview(req: ApiRequest, res: ApiResponse): P
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
-    console.error(
-      'AI weekly review error:',
-      err instanceof Error ? err.message : 'Unknown error',
-    );
-    respondAiError(res, err, 'Could not generate your weekly review right now.');
+    respondAiError(res, ctx, err, 'Could not generate your weekly review right now.');
   }
 }

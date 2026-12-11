@@ -390,12 +390,26 @@ RULES:
 
   const turns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
   for (const h of params.history.slice(-10)) {
-    turns.push({
-      role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: h.content }],
-    });
+    const text = h.content.trim();
+    if (!text) continue;
+    const role: 'user' | 'model' = h.role === 'assistant' ? 'model' : 'user';
+    // Ensure multi-turn contents always start with a user turn
+    if (turns.length === 0 && role === 'model') continue;
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+    } else {
+      turns.push({ role, parts: [{ text }] });
+    }
   }
-  turns.push({ role: 'user', parts: [{ text: params.message }] });
+
+  const latestMessage = params.message.trim();
+  const lastTurn = turns[turns.length - 1];
+  if (lastTurn && lastTurn.role === 'user') {
+    lastTurn.parts[0].text = `${lastTurn.parts[0].text}\n\n${latestMessage}`;
+  } else {
+    turns.push({ role: 'user', parts: [{ text: latestMessage }] });
+  }
 
   const reply = await provider.generateText({
     systemInstruction,

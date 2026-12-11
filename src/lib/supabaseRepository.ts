@@ -118,6 +118,56 @@ function getCachedAvatar(userId: string): string | null {
   }
 }
 
+const MAX_JWT_AVATAR_LENGTH = 2_400;
+
+async function compactAvatarForUserMetadata(avatarUrl: string | null): Promise<string | null> {
+  if (!avatarUrl) return null;
+  if (avatarUrl.startsWith('https://') || avatarUrl.length <= MAX_JWT_AVATAR_LENGTH) {
+    return avatarUrl;
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return null;
+  }
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = avatarUrl;
+    });
+
+    const attempts: Array<{ size: number; quality: number }> = [
+      { size: 72, quality: 0.65 },
+      { size: 56, quality: 0.55 },
+      { size: 48, quality: 0.45 },
+    ];
+
+    for (const { size, quality } of attempts) {
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, size, size);
+
+      const webp = canvas.toDataURL('image/webp', quality);
+      if (webp.startsWith('data:image/webp') && webp.length <= MAX_JWT_AVATAR_LENGTH) {
+        return webp;
+      }
+      const jpeg = canvas.toDataURL('image/jpeg', quality);
+      if (jpeg.length <= MAX_JWT_AVATAR_LENGTH) {
+        return jpeg;
+      }
+    }
+  } catch {
+    // Fall back to keeping the full-resolution image in localStorage only
+  }
+  return null;
+}
+
 function setCachedAvatar(userId: string, avatarUrl: string | null): void {
   if (typeof window === 'undefined') return;
   const safe = sanitizeAvatarUrl(avatarUrl);
@@ -345,15 +395,42 @@ export const supabaseRepo = {
       mapItem(row, remindersByItem.get(row.id) ?? [], inbox?.id || ''),
     );
 
-    const rawMetaAvatar =
-      user.user_metadata && 'avatar_url' in user.user_metadata
-        ? user.user_metadata.avatar_url
-        : user.user_metadata?.picture ?? getCachedAvatar(user.id);
-    const safeAvatar = sanitizeAvatarUrl(rawMetaAvatar);
-    setCachedAvatar(user.id, safeAvatar);
+    const cachedAvatar = getCachedAvatar(user.id);
+    const hasMetaAvatarKey = Boolean(user.user_metadata && 'avatar_url' in user.user_metadata);
+    const rawMetaAvatar = hasMetaAvatarKey
+      ? user.user_metadata.avatar_url
+      : user.user_metadata?.picture ?? cachedAvatar;
+    const safeMetaAvatar = sanitizeAvatarUrl(rawMetaAvatar);
+
+    // If an older session stored a large base64 avatar directly in user_metadata,
+    // preserve the crisp copy locally and compact user_metadata in the background
+    // so Supabase JWT access tokens stay well below HTTP header size limits.
+    if (
+      safeMetaAvatar &&
+      safeMetaAvatar.startsWith('data:image/') &&
+      safeMetaAvatar.length > MAX_JWT_AVATAR_LENGTH
+    ) {
+      setCachedAvatar(user.id, safeMetaAvatar);
+      void compactAvatarForUserMetadata(safeMetaAvatar).then((compact) => {
+        if (compact) {
+          void supabase.auth.updateUser({ data: { avatar_url: compact } });
+        }
+      });
+    }
+
+    const resolvedAvatar =
+      hasMetaAvatarKey && user.user_metadata.avatar_url === null
+        ? null
+        : cachedAvatar &&
+            safeMetaAvatar &&
+            safeMetaAvatar.startsWith('data:image/') &&
+            cachedAvatar.length >= safeMetaAvatar.length
+          ? cachedAvatar
+          : safeMetaAvatar ?? cachedAvatar;
+    setCachedAvatar(user.id, resolvedAvatar);
 
     return {
-      profile: mapProfile(profileRow, safeAvatar),
+      profile: mapProfile(profileRow, resolvedAvatar),
       categories,
       items,
       reminders,
@@ -376,11 +453,17 @@ export const supabaseRepo = {
     if (patch.avatarUrl !== undefined) {
       sanitizedAvatar = sanitizeAvatarUrl(patch.avatarUrl);
       setCachedAvatar(userId, sanitizedAvatar);
-      const { error: authErr } = await supabase.auth.updateUser({
-        data: { avatar_url: sanitizedAvatar },
-      });
-      if (authErr) {
-        throw new Error(authErr.message || 'Could not save profile photo.');
+      const compactMetaAvatar =
+        sanitizedAvatar === null
+          ? null
+          : await compactAvatarForUserMetadata(sanitizedAvatar);
+      if (sanitizedAvatar === null || compactMetaAvatar !== null) {
+        const { error: authErr } = await supabase.auth.updateUser({
+          data: { avatar_url: compactMetaAvatar },
+        });
+        if (authErr) {
+          throw new Error(authErr.message || 'Could not save profile photo.');
+        }
       }
     }
 

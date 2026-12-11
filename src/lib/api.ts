@@ -13,32 +13,98 @@ import type {
 import { computeHabitStats } from './productivity.ts';
 import { supabase } from './supabase.ts';
 
-async function getAccessToken(): Promise<string> {
-  const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
-  if (!token) {
-    throw new Error('Please sign in to use Kova AI.');
-  }
-  return token;
+const SESSION_EXPIRY_BUFFER_MS = 30_000;
+const CLIENT_AI_TIMEOUT_MS = 28_000;
+const JWT_STRUCTURE_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const inFlightInterpret = new Map<string, Promise<{ interpretation: VoiceInterpretationResult }>>();
+let inFlightSessionRefresh: Promise<string | null> | null = null;
+
+function isValidSessionJwt(token: string | undefined | null): token is string {
+  return typeof token === 'string' && JWT_STRUCTURE_PATTERN.test(token.trim());
 }
 
-const CLIENT_AI_TIMEOUT_MS = 28_000;
-const inFlightInterpret = new Map<string, Promise<{ interpretation: VoiceInterpretationResult }>>();
+async function refreshSessionToken(): Promise<string | null> {
+  if (!inFlightSessionRefresh) {
+    inFlightSessionRefresh = supabase.auth
+      .refreshSession()
+      .then(({ data, error }) => {
+        if (error) return null;
+        const refreshed = data.session?.access_token?.trim();
+        return isValidSessionJwt(refreshed) ? refreshed : null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inFlightSessionRefresh = null;
+      });
+  }
+  return inFlightSessionRefresh;
+}
 
-async function postAi<T>(url: string, body: Record<string, unknown>): Promise<T> {
-  const token = await getAccessToken();
+async function getValidAccessToken(endpoint: string, forceRefresh = false): Promise<string> {
+  if (forceRefresh) {
+    const refreshed = await refreshSessionToken();
+    if (!refreshed) {
+      console.warn('[Kova AI] Session refresh failed', { endpoint, hasAccessToken: false });
+      throw new Error('Your session expired. Please sign in again to use Kova AI.');
+    }
+    return refreshed;
+  }
+
+  const { data, error } = await supabase.auth.getSession();
+  const session = !error ? data.session : null;
+  const rawToken = session?.access_token?.trim();
+  const currentToken = isValidSessionJwt(rawToken) ? rawToken : null;
+
+  const expiresAtMs =
+    typeof session?.expires_at === 'number' ? session.expires_at * 1000 : null;
+  const isExpiringSoon =
+    expiresAtMs !== null && expiresAtMs <= Date.now() + SESSION_EXPIRY_BUFFER_MS;
+
+  if (currentToken && !isExpiringSoon) {
+    return currentToken;
+  }
+
+  // Session is missing, expired, or close to expiring: attempt a safe refresh.
+  const refreshed = await refreshSessionToken();
+  if (refreshed) {
+    return refreshed;
+  }
+
+  if (currentToken && (expiresAtMs === null || expiresAtMs > Date.now())) {
+    return currentToken;
+  }
+
+  console.warn('[Kova AI] No valid Supabase session for protected request', {
+    endpoint,
+    hasSession: Boolean(session),
+    hasAccessToken: Boolean(currentToken),
+  });
+
+  throw new Error(
+    session
+      ? 'Your session expired. Please sign in again to use Kova AI.'
+      : 'Please sign in to use Kova AI.',
+  );
+}
+
+async function sendAiRequest(
+  url: string,
+  bodyJson: string,
+  accessToken: string,
+): Promise<Response> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), CLIENT_AI_TIMEOUT_MS);
 
-  let response: Response;
+  const headers = new Headers();
+  headers.set('Content-Type', 'application/json');
+  headers.set('Authorization', `Bearer ${accessToken}`);
+
   try {
-    response = await fetch(url, {
+    return await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(body),
+      credentials: 'same-origin',
+      headers,
+      body: bodyJson,
       signal: controller.signal,
     });
   } catch (err: unknown) {
@@ -49,29 +115,80 @@ async function postAi<T>(url: string, body: Record<string, unknown>): Promise<T>
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+async function postAi<T>(url: string, body: Record<string, unknown>): Promise<T> {
+  const bodyJson = JSON.stringify(body);
+  let token = await getValidAccessToken(url, false);
+  let response = await sendAiRequest(url, bodyJson, token);
+
+  // If the backend rejects with 401 (e.g. stale/rotated JWT), refresh once and retry safely.
+  if (response.status === 401) {
+    console.warn('[Kova AI] Auth rejected, attempting session refresh', {
+      endpoint: url,
+      hasAuthHeader: true,
+      status: 401,
+    });
+    const refreshedToken = await refreshSessionToken();
+    if (refreshedToken && refreshedToken !== token) {
+      token = refreshedToken;
+      response = await sendAiRequest(url, bodyJson, token);
+    }
+  }
 
   const contentType = response.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
 
   if (!response.ok) {
-    let message =
-      response.status === 401
-        ? 'Your session expired. Please sign in again to use Kova AI.'
-        : response.status === 413
-          ? 'The voice recording or request was too large. Try a shorter recording.'
-          : response.status === 429
-            ? 'Too many AI requests right now. Please wait a moment and try again.'
-            : response.status === 504
-              ? 'Kova AI timed out. Please try again.'
-              : `Kova AI is temporarily unavailable (${response.status}). You can still save manually.`;
-    if (isJson) {
-      try {
-        const parsed = (await response.json()) as { error?: string };
-        if (parsed?.error) message = parsed.error;
-      } catch {
-        // keep friendly fallback
+    let parsed: {
+      error?: string;
+      code?: string;
+      source?: string;
+      model?: string;
+      requestId?: string;
+    } | null = null;
+    try {
+      const rawText = await response.text();
+      if (rawText.trim().startsWith('{')) {
+        parsed = JSON.parse(rawText) as {
+          error?: string;
+          code?: string;
+          source?: string;
+          model?: string;
+          requestId?: string;
+        };
       }
+    } catch {
+      parsed = null;
     }
+
+    const fallbackMessage =
+      response.status === 400
+        ? 'Kova AI could not process that request (HTTP 400). Please try again.'
+        : response.status === 401
+          ? 'Your session expired. Please sign in again to use Kova AI.'
+          : response.status === 413
+            ? 'The voice recording or request was too large. Try a shorter recording.'
+            : response.status === 429
+              ? 'Too many AI requests right now. Please wait a moment and try again.'
+              : response.status === 504
+                ? 'Kova AI timed out. Please try again.'
+                : `Kova AI is temporarily unavailable (${response.status}). You can still save manually.`;
+
+    const message =
+      typeof parsed?.error === 'string' && parsed.error.trim().length > 0
+        ? parsed.error.trim()
+        : fallbackMessage;
+
+    console.warn('[Kova AI] Request failed', {
+      endpoint: url,
+      status: response.status,
+      source: parsed?.source ?? null,
+      code: parsed?.code ?? null,
+      model: parsed?.model ?? null,
+      requestId: parsed?.requestId ?? response.headers.get('x-request-id') ?? null,
+    });
+
     throw new Error(message);
   }
 
