@@ -31,6 +31,7 @@ import { supabase } from './lib/supabase.ts';
 import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
 import type {
   AiRecommendation,
+  Category,
   CategoryIconName,
   Habit,
   HabitLog,
@@ -928,8 +929,8 @@ export default function App() {
     name: string;
     icon: CategoryIconName;
     color: string;
-  }) => {
-    if (!workspace || !authUser) return;
+  }): Promise<Category | null> => {
+    if (!workspace || !authUser) return null;
     const category = await supabaseRepo.createCategory(authUser.id, {
       ...data,
       sortOrder: workspace.categories.length,
@@ -938,6 +939,7 @@ export default function App() {
       prev ? { ...prev, categories: [...prev.categories, category] } : prev,
     );
     showToast('Category created', category.name);
+    return category;
   };
 
   const handleUpdateCategory = async (
@@ -1442,7 +1444,9 @@ export default function App() {
             timezone={tz}
             selectedCategoryId={selectedCategoryId}
             onSelectCategory={handleSelectCategory}
-            onCreateCategory={handleCreateCategory}
+            onCreateCategory={async (data) => {
+              await handleCreateCategory(data);
+            }}
             onUpdateCategory={handleUpdateCategory}
             onDeleteCategory={handleDeleteCategory}
             onOpenQuickAddInCategory={(catId) => openQuickAdd({ categoryId: catId })}
@@ -1538,6 +1542,7 @@ export default function App() {
         onAddExtraReminder={handleAddExtraReminder}
         onDeleteReminder={handleDeleteReminder}
         onDeleteItem={handleDeleteItem}
+        onCreateCategory={handleCreateCategory}
           />
         </Suspense>
       )}

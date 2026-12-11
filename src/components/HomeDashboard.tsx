@@ -203,22 +203,12 @@ export function HomeDashboard({
         {/* QUICK CAPTURE Bar */}
         <form onSubmit={handleQuickSubmit} className="relative">
           <div className="flex items-center gap-2 rounded-2xl bg-surface border border-edge-strong focus-within:border-[#8215F5]/70 px-3 py-2 transition-colors">
-            <button
-              type="button"
-              onClick={onOpenVoice}
-              aria-label="Speak command with voice assistant"
-              title="Speak in English, Hindi, or Hinglish"
-              className="w-10 h-10 rounded-xl bg-[#8215F5] hover:bg-[#9333FA] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-            >
-              <Mic className="w-4 h-4" />
-            </button>
-
             <input
               type="text"
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
               placeholder="Capture a task, idea, or say “Kal subah 10 baje iQOO follow-up”…"
-              className="flex-1 min-w-0 bg-transparent text-[15px] text-ink placeholder:text-ink-faint focus:outline-none px-1.5"
+              className="flex-1 min-w-0 bg-transparent text-[15px] text-ink placeholder:text-ink-faint focus:outline-none pl-2 pr-1.5"
             />
 
             {quickText.trim().length > 0 && (
@@ -246,6 +236,16 @@ export function HomeDashboard({
                 </button>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={onOpenVoice}
+              aria-label="Speak command with voice assistant"
+              title="Speak in English, Hindi, or Hinglish"
+              className="w-10 h-10 rounded-xl bg-[#8215F5] hover:bg-[#9333FA] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+            >
+              <Mic className="w-4 h-4" />
+            </button>
           </div>
 
           {suggestedCat && quickText.trim().length > 2 && (

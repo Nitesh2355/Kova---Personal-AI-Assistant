@@ -17,19 +17,25 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useVoiceAssistant } from '../hooks/useVoiceAssistant.ts';
 import { aiApi } from '../lib/api.ts';
 import {
+  getDateTimePartsInTimezone,
+  zonedPartsToIso,
+} from '../lib/dateTimeParts.ts';
+import {
+  CATEGORY_COLOR_SWATCHES,
   formatFriendlyDue,
   suggestCategoryId,
-  toDateTimeLocalValue,
 } from '../lib/helpers.ts';
 import type {
   Category,
+  CategoryIconName,
   Item,
   ItemType,
   Profile,
   RecurrenceType,
   VoiceInterpretationResult,
 } from '../shared/types.ts';
-import { CategoryIcon } from './CategoryIcon.tsx';
+import { CATEGORY_ICON_OPTIONS, CategoryIcon } from './CategoryIcon.tsx';
+import { DateTimePickerField } from './DateTimePickerField.tsx';
 
 interface QuickAddSheetProps {
   open: boolean;
@@ -60,6 +66,11 @@ interface QuickAddSheetProps {
   onAddExtraReminder?: (itemId: string, scheduledAt: string) => Promise<void>;
   onDeleteReminder?: (reminderId: string) => Promise<void>;
   onDeleteItem?: (item: Item) => Promise<void>;
+  onCreateCategory?: (data: {
+    name: string;
+    icon: CategoryIconName;
+    color: string;
+  }) => Promise<Category | null>;
 }
 
 const ITEM_TYPES: Array<{ id: ItemType; label: string }> = [
@@ -92,6 +103,7 @@ export function QuickAddSheet({
   onAddExtraReminder,
   onDeleteReminder,
   onDeleteItem,
+  onCreateCategory,
 }: QuickAddSheetProps) {
   const inboxCat =
     categories.find((c) => c.isSystemInbox || c.name.toLowerCase() === 'inbox') || categories[0];
@@ -103,12 +115,18 @@ export function QuickAddSheet({
   const [categoryId, setCategoryId] = useState<string>(inboxCat?.id || '');
   const [categoryTouched, setCategoryTouched] = useState(false);
   const [suggestedCatId, setSuggestedCatId] = useState<string | null>(null);
-  const [dueLocal, setDueLocal] = useState('');
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatIcon, setNewCatIcon] = useState<CategoryIconName>('folder');
+  const [newCatColor, setNewCatColor] = useState<string>(CATEGORY_COLOR_SWATCHES[0]);
+  const [creatingCategory, setCreatingCategory] = useState(false);
+  const [newCatError, setNewCatError] = useState<string | null>(null);
+  const [dueAtIso, setDueAtIso] = useState<string | null>(null);
   const [showSchedule, setShowSchedule] = useState(false);
   const [recurrence, setRecurrence] = useState<RecurrenceType>('none');
   const [customInterval, setCustomInterval] = useState(3);
   const [isFavourite, setIsFavourite] = useState(false);
-  const [extraReminderLocal, setExtraReminderLocal] = useState('');
+  const [extraReminderIso, setExtraReminderIso] = useState<string | null>(null);
   const [pendingExtraReminders, setPendingExtraReminders] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
@@ -116,6 +134,7 @@ export function QuickAddSheet({
   const [formError, setFormError] = useState<string | null>(null);
 
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const newCatInputRef = useRef<HTMLInputElement | null>(null);
   const titleRef = useRef(title);
   titleRef.current = title;
   const autoStartedRef = useRef(false);
@@ -155,7 +174,7 @@ export function QuickAddSheet({
           }
         }
         if (interpretation.dueAt) {
-          setDueLocal(toDateTimeLocalValue(interpretation.dueAt));
+          setDueAtIso(interpretation.dueAt);
           setShowSchedule(true);
         }
         if (interpretation.recurrence) {
@@ -199,8 +218,13 @@ export function QuickAddSheet({
 
     setFormError(null);
     setClarification(null);
-    setExtraReminderLocal('');
+    setExtraReminderIso(null);
     setPendingExtraReminders([]);
+    setAddingCategory(false);
+    setNewCatName('');
+    setNewCatIcon('folder');
+    setNewCatColor(CATEGORY_COLOR_SWATCHES[0]);
+    setNewCatError(null);
 
     if (editingItem) {
       setItemType(editingItem.itemType);
@@ -210,7 +234,7 @@ export function QuickAddSheet({
       setCategoryId(editingItem.categoryId || inboxCat?.id || '');
       setCategoryTouched(true);
       setSuggestedCatId(null);
-      setDueLocal(toDateTimeLocalValue(editingItem.dueAt));
+      setDueAtIso(editingItem.dueAt ?? null);
       setShowSchedule(Boolean(editingItem.dueAt || editingItem.itemType === 'reminder'));
       const firstRem = editingItem.reminders?.[0];
       setRecurrence(firstRem?.recurrence || 'none');
@@ -225,7 +249,7 @@ export function QuickAddSheet({
       setCategoryId(initialCat);
       setCategoryTouched(Boolean(defaultCategoryId));
       setSuggestedCatId(null);
-      setDueLocal('');
+      setDueAtIso(null);
       setShowSchedule(defaultItemType === 'reminder');
       setRecurrence('none');
       setCustomInterval(3);
@@ -269,26 +293,55 @@ export function QuickAddSheet({
 
   if (!open) return null;
 
+  const tz = profile.timezone || 'Asia/Kolkata';
+
   const applyQuickPreset = (preset: 'evening' | 'tomorrow10' | 'nextMon') => {
-    const d = new Date();
+    const now = new Date();
+    const nowParts = getDateTimePartsInTimezone(now, tz);
+    const baseUtc = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day));
+
+    let hour24 = 18;
     if (preset === 'evening') {
-      d.setHours(18, 0, 0, 0);
-      if (d.getTime() < Date.now()) d.setDate(d.getDate() + 1);
+      hour24 = 18;
+      const eveningIso = zonedPartsToIso(
+        {
+          year: baseUtc.getUTCFullYear(),
+          month: baseUtc.getUTCMonth() + 1,
+          day: baseUtc.getUTCDate(),
+          hour24: 18,
+          minute: 0,
+        },
+        tz,
+      );
+      if (new Date(eveningIso).getTime() < now.getTime()) {
+        baseUtc.setUTCDate(baseUtc.getUTCDate() + 1);
+      }
     } else if (preset === 'tomorrow10') {
-      d.setDate(d.getDate() + 1);
-      d.setHours(10, 0, 0, 0);
+      baseUtc.setUTCDate(baseUtc.getUTCDate() + 1);
+      hour24 = 10;
     } else {
-      const daysUntilMon = ((8 - d.getDay()) % 7) || 7;
-      d.setDate(d.getDate() + daysUntilMon);
-      d.setHours(9, 0, 0, 0);
+      const daysUntilMon = ((8 - baseUtc.getUTCDay()) % 7) || 7;
+      baseUtc.setUTCDate(baseUtc.getUTCDate() + daysUntilMon);
+      hour24 = 9;
     }
-    setDueLocal(toDateTimeLocalValue(d.toISOString()));
+
+    const iso = zonedPartsToIso(
+      {
+        year: baseUtc.getUTCFullYear(),
+        month: baseUtc.getUTCMonth() + 1,
+        day: baseUtc.getUTCDate(),
+        hour24,
+        minute: 0,
+      },
+      tz,
+    );
+    setDueAtIso(iso);
     setShowSchedule(true);
   };
 
   const handleAddExtraReminder = async () => {
-    if (!extraReminderLocal) return;
-    const parsed = new Date(extraReminderLocal);
+    if (!extraReminderIso) return;
+    const parsed = new Date(extraReminderIso);
     if (Number.isNaN(parsed.getTime())) return;
     const iso = parsed.toISOString();
     if (editingItem && onAddExtraReminder) {
@@ -296,7 +349,48 @@ export function QuickAddSheet({
     } else {
       setPendingExtraReminders((prev) => [...prev, iso]);
     }
-    setExtraReminderLocal('');
+    setExtraReminderIso(null);
+  };
+
+  const handleInlineCreateCategory = async () => {
+    if (!onCreateCategory || creatingCategory) return;
+    const trimmed = newCatName.trim();
+    if (!trimmed) {
+      setNewCatError('Please enter a category name.');
+      return;
+    }
+    const existing = categories.find((c) => c.name.toLowerCase() === trimmed.toLowerCase());
+    if (existing) {
+      setCategoryId(existing.id);
+      setCategoryTouched(true);
+      setSuggestedCatId(null);
+      setAddingCategory(false);
+      setNewCatName('');
+      setNewCatError(null);
+      return;
+    }
+    setCreatingCategory(true);
+    setNewCatError(null);
+    try {
+      const created = await onCreateCategory({
+        name: trimmed,
+        icon: newCatIcon,
+        color: newCatColor,
+      });
+      if (created) {
+        setCategoryId(created.id);
+        setCategoryTouched(true);
+        setSuggestedCatId(null);
+      }
+      setAddingCategory(false);
+      setNewCatName('');
+      setNewCatIcon('folder');
+      setNewCatColor(CATEGORY_COLOR_SWATCHES[0]);
+    } catch (err: unknown) {
+      setNewCatError(err instanceof Error ? err.message : 'Could not create category.');
+    } finally {
+      setCreatingCategory(false);
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -309,8 +403,8 @@ export function QuickAddSheet({
     setFormError(null);
     try {
       let dueIso: string | null = null;
-      if (dueLocal) {
-        const parsedDue = new Date(dueLocal);
+      if (dueAtIso) {
+        const parsedDue = new Date(dueAtIso);
         if (Number.isNaN(parsedDue.getTime())) {
           setFormError('Please pick a valid date and time.');
           setSaving(false);
@@ -603,7 +697,7 @@ export function QuickAddSheet({
                 <span className="text-[11px] font-medium text-accent-soft">Auto-suggested</span>
               )}
             </div>
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               {categories.map((cat) => {
                 const selected = categoryId === cat.id;
                 return (
@@ -615,7 +709,7 @@ export function QuickAddSheet({
                       setCategoryTouched(true);
                       setSuggestedCatId(null);
                     }}
-                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-xs font-medium border transition-colors whitespace-nowrap cursor-pointer ${
                       selected
                         ? 'bg-[#8215F5]/15 border-[#8215F5]/60 text-ink'
                         : 'bg-canvas border-edge text-ink-muted hover:text-ink hover:border-edge-strong'
@@ -623,14 +717,143 @@ export function QuickAddSheet({
                   >
                     <CategoryIcon
                       name={cat.icon}
-                      className="w-3.5 h-3.5"
+                      className="w-3.5 h-3.5 shrink-0"
                       style={{ color: cat.color }}
                     />
                     <span>{cat.name}</span>
                   </button>
                 );
               })}
+
+              {onCreateCategory && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !addingCategory;
+                    setAddingCategory(next);
+                    setNewCatError(null);
+                    if (next) {
+                      window.setTimeout(() => newCatInputRef.current?.focus(), 50);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-xs font-medium border border-dashed transition-colors whitespace-nowrap cursor-pointer ${
+                    addingCategory
+                      ? 'bg-[#8215F5]/12 border-[#8215F5]/60 text-accent-soft'
+                      : 'bg-canvas/60 border-edge-strong text-ink-muted hover:text-ink hover:border-[#8215F5]/50'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add category</span>
+                </button>
+              )}
             </div>
+
+            {addingCategory && onCreateCategory && (
+              <div className="mt-2.5 rounded-2xl bg-surface-sub border border-edge-strong p-3 space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <div
+                    className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                    style={{ backgroundColor: `${newCatColor}22` }}
+                  >
+                    <CategoryIcon
+                      name={newCatIcon}
+                      className="w-4 h-4"
+                      style={{ color: newCatColor }}
+                    />
+                  </div>
+                  <input
+                    ref={newCatInputRef}
+                    type="text"
+                    value={newCatName}
+                    onChange={(e) => {
+                      setNewCatName(e.target.value);
+                      if (newCatError) setNewCatError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleInlineCreateCategory();
+                      } else if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        setAddingCategory(false);
+                        setNewCatError(null);
+                      }
+                    }}
+                    placeholder="New category name…"
+                    maxLength={40}
+                    className="flex-1 min-w-0 h-9 px-3 rounded-xl bg-surface border border-edge-strong text-xs text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingCategory || !newCatName.trim()}
+                    onClick={() => void handleInlineCreateCategory()}
+                    className="h-9 px-3 rounded-xl bg-[#8215F5] hover:bg-[#9333FA] disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                  >
+                    {creatingCategory ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>Add</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddingCategory(false);
+                      setNewCatError(null);
+                    }}
+                    aria-label="Cancel adding category"
+                    className="w-9 h-9 rounded-xl text-ink-muted hover:text-ink hover:bg-tint flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Color swatches */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CATEGORY_COLOR_SWATCHES.map((swatch) => (
+                    <button
+                      key={swatch}
+                      type="button"
+                      onClick={() => setNewCatColor(swatch)}
+                      aria-label={`Select color ${swatch}`}
+                      className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform cursor-pointer ${
+                        newCatColor === swatch
+                          ? 'ring-2 ring-ink ring-offset-2 ring-offset-surface-sub scale-105'
+                          : 'hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: swatch }}
+                    >
+                      {newCatColor === swatch && <Check className="w-3 h-3 text-white" />}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Icon selector */}
+                <div className="flex flex-wrap items-center gap-1">
+                  {CATEGORY_ICON_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.name}
+                      type="button"
+                      onClick={() => setNewCatIcon(opt.name)}
+                      title={opt.label}
+                      aria-label={opt.label}
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                        newCatIcon === opt.name
+                          ? 'bg-[#8215F5]/18 text-accent-soft border border-[#8215F5]/50'
+                          : 'bg-surface border border-edge text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      <CategoryIcon name={opt.name} className="w-3.5 h-3.5" />
+                    </button>
+                  ))}
+                </div>
+
+                {newCatError && (
+                  <p className="text-[11px] text-rose-500 dark:text-rose-400">{newCatError}</p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Date, Time & Recurrence (Optional) */}
@@ -651,11 +874,11 @@ export function QuickAddSheet({
                     <Clock className="w-3.5 h-3.5 text-accent-soft" />
                     Date &amp; reminder time
                   </span>
-                  {dueLocal && (
+                  {dueAtIso && (
                     <button
                       type="button"
                       onClick={() => {
-                        setDueLocal('');
+                        setDueAtIso(null);
                         setRecurrence('none');
                       }}
                       className="text-[11px] text-ink-muted hover:text-rose-500 cursor-pointer"
@@ -690,14 +913,13 @@ export function QuickAddSheet({
                   </button>
                 </div>
 
-                <input
-                  type="datetime-local"
-                  value={dueLocal}
-                  onChange={(e) => setDueLocal(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl bg-surface border border-edge-strong text-sm text-ink focus:outline-none focus:border-[#8215F5] tabular-nums"
+                <DateTimePickerField
+                  value={dueAtIso}
+                  timezone={tz}
+                  onChange={setDueAtIso}
                 />
 
-                {dueLocal && (
+                {dueAtIso && (
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center gap-1.5 text-xs text-ink-muted">
                       <Repeat className="w-3.5 h-3.5 text-accent-soft" />
@@ -788,17 +1010,19 @@ export function QuickAddSheet({
                       ))}
 
                       <div className="flex items-center gap-2">
-                        <input
-                          type="datetime-local"
-                          value={extraReminderLocal}
-                          onChange={(e) => setExtraReminderLocal(e.target.value)}
-                          className="flex-1 h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs text-ink tabular-nums"
-                        />
+                        <div className="flex-1 min-w-0">
+                          <DateTimePickerField
+                            value={extraReminderIso}
+                            timezone={tz}
+                            compact
+                            onChange={setExtraReminderIso}
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => void handleAddExtraReminder()}
-                          disabled={!extraReminderLocal}
-                          className="h-9 px-3 rounded-lg bg-elevated hover:bg-elevated-hover disabled:opacity-40 text-xs font-medium text-ink inline-flex items-center gap-1 cursor-pointer"
+                          disabled={!extraReminderIso}
+                          className="h-9 px-3 rounded-lg bg-elevated hover:bg-elevated-hover disabled:opacity-40 text-xs font-medium text-ink inline-flex items-center gap-1 shrink-0 cursor-pointer"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           Add

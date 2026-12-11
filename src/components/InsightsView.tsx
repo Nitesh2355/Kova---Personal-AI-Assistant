@@ -610,6 +610,7 @@ export function InsightsView({
                   recommendation={rec}
                   categories={categories}
                   items={items}
+                  timezone={profile.timezone || 'Asia/Kolkata'}
                   onApply={onApplyRecommendation}
                   onSaveEdited={onSaveEditedRecommendation}
                   onRefineWithAi={onRefineRecommendation}
@@ -642,6 +643,7 @@ export function InsightsView({
                       recommendation={rec}
                       categories={categories}
                       items={items}
+                      timezone={profile.timezone || 'Asia/Kolkata'}
                       onApply={onApplyRecommendation}
                       onSaveEdited={onSaveEditedRecommendation}
                       onRefineWithAi={onRefineRecommendation}

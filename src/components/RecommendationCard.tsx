@@ -16,11 +16,13 @@ import type {
   RecommendationAction,
   RecommendationCategory,
 } from '../shared/types.ts';
+import { DateTimePickerField } from './DateTimePickerField.tsx';
 
 interface RecommendationCardProps {
   recommendation: AiRecommendation;
   categories: Category[];
   items: Item[];
+  timezone?: string;
   onApply: (rec: AiRecommendation) => Promise<void>;
   onSaveEdited: (rec: AiRecommendation) => Promise<void>;
   onRefineWithAi: (
@@ -37,14 +39,6 @@ const CATEGORY_LABELS: Record<RecommendationCategory, string> = {
   productivity: 'Productivity',
   growth: 'Growth',
 };
-
-function toDatetimeLocalValue(iso?: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
 
 function summarizeAction(action: RecommendationAction, itemMap: Map<string, Item>): string {
   if (action.description?.trim()) return action.description.trim();
@@ -87,6 +81,7 @@ export function RecommendationCard({
   recommendation,
   categories,
   items,
+  timezone = 'Asia/Kolkata',
   onApply,
   onSaveEdited,
   onRefineWithAi,
@@ -440,20 +435,15 @@ export function RecommendationCard({
                 )}
 
               {action.type === 'reschedule_items' && (
-                <label className="block space-y-1">
-                  <span className="text-[11px] text-ink-muted">New due date &amp; time</span>
-                  <input
-                    type="datetime-local"
-                    value={toDatetimeLocalValue(action.dueAt)}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      updateDraftAction(idx, {
-                        dueAt: val ? new Date(val).toISOString() : null,
-                      });
-                    }}
-                    className="w-full h-9 rounded-lg bg-surface border border-edge-strong px-2.5 text-xs text-ink focus:outline-none focus:border-[#8215F5]"
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] text-ink-muted">New due date &amp; time</span>
+                  <DateTimePickerField
+                    value={action.dueAt ?? null}
+                    timezone={timezone}
+                    compact
+                    onChange={(nextIso) => updateDraftAction(idx, { dueAt: nextIso })}
                   />
-                </label>
+                </div>
               )}
 
               {action.type === 'create_habit' && (
