@@ -88,7 +88,7 @@
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    overscroll-behavior-y: none;
+    overscroll-behavior-y: auto;
     transition: background-color 180ms ease, color 180ms ease;
   }
 

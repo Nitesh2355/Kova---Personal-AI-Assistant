@@ -229,7 +229,7 @@ export function MaterialTimePickerDialog({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overscroll-contain"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) handleCancel();
       }}
