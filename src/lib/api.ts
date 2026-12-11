@@ -1,10 +1,17 @@
 import type {
+  ActiveAiProviderId,
   AiChatMessage,
+  AiFallbackEntry,
+  AiKeyTestResult,
+  AiModelInfo,
+  AiProviderManagerState,
+  AiProviderSettings,
   AiRecommendation,
   Category,
   Habit,
   HabitLog,
   Item,
+  MaskedAiProviderKey,
   ProductivityMetrics,
   VoiceInterpretationResult,
   VoiceLanguage,
@@ -88,23 +95,26 @@ async function getValidAccessToken(endpoint: string, forceRefresh = false): Prom
 }
 
 async function sendAiRequest(
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   url: string,
-  bodyJson: string,
+  bodyJson: string | undefined,
   accessToken: string,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), CLIENT_AI_TIMEOUT_MS);
 
   const headers = new Headers();
-  headers.set('Content-Type', 'application/json');
+  if (bodyJson !== undefined) {
+    headers.set('Content-Type', 'application/json');
+  }
   headers.set('Authorization', `Bearer ${accessToken}`);
 
   try {
     return await fetch(url, {
-      method: 'POST',
+      method,
       credentials: 'same-origin',
       headers,
-      body: bodyJson,
+      ...(bodyJson !== undefined ? { body: bodyJson } : {}),
       signal: controller.signal,
     });
   } catch (err: unknown) {
@@ -117,10 +127,14 @@ async function sendAiRequest(
   }
 }
 
-async function postAi<T>(url: string, body: Record<string, unknown>): Promise<T> {
-  const bodyJson = JSON.stringify(body);
+async function requestAi<T>(
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+  url: string,
+  body?: Record<string, unknown>,
+): Promise<T> {
+  const bodyJson = body !== undefined ? JSON.stringify(body) : undefined;
   let token = await getValidAccessToken(url, false);
-  let response = await sendAiRequest(url, bodyJson, token);
+  let response = await sendAiRequest(method, url, bodyJson, token);
 
   // If the backend rejects with 401 (e.g. stale/rotated JWT), refresh once and retry safely.
   if (response.status === 401) {
@@ -132,7 +146,7 @@ async function postAi<T>(url: string, body: Record<string, unknown>): Promise<T>
     const refreshedToken = await refreshSessionToken();
     if (refreshedToken && refreshedToken !== token) {
       token = refreshedToken;
-      response = await sendAiRequest(url, bodyJson, token);
+      response = await sendAiRequest(method, url, bodyJson, token);
     }
   }
 
@@ -197,6 +211,10 @@ async function postAi<T>(url: string, body: Record<string, unknown>): Promise<T>
   }
 
   return (await response.json()) as T;
+}
+
+function postAi<T>(url: string, body: Record<string, unknown>): Promise<T> {
+  return requestAi<T>('POST', url, body);
 }
 
 function serializeWorkspacePayload(params: {
@@ -305,6 +323,8 @@ export const aiApi = {
   async chat(params: {
     message: string;
     history: AiChatMessage[];
+    conversationSummary?: string;
+    olderMessagesToSummarize?: Array<{ role: 'user' | 'assistant'; content: string }>;
     displayName?: string;
     timezone: string;
     voiceLanguage: VoiceLanguage;
@@ -314,10 +334,20 @@ export const aiApi = {
     habitLogs?: HabitLog[];
     productivity?: ProductivityMetrics;
     weeklyReviewContext?: string;
-  }): Promise<{ reply: string }> {
+  }): Promise<{ reply: string; updatedSummary?: string | null }> {
     return postAi('/api/ai/chat', {
       message: params.message,
-      history: params.history.slice(-10).map((m) => ({ role: m.role, content: m.content })),
+      history: params.history.slice(-15).map((m) => ({ role: m.role, content: m.content })),
+      ...(params.conversationSummary?.trim()
+        ? { conversationSummary: params.conversationSummary.trim().slice(0, 1200) }
+        : {}),
+      ...(params.olderMessagesToSummarize && params.olderMessagesToSummarize.length > 0
+        ? {
+            olderMessagesToSummarize: params.olderMessagesToSummarize
+              .slice(0, 12)
+              .map((m) => ({ role: m.role, content: m.content.slice(0, 1000) })),
+          }
+        : {}),
       voiceLanguage: params.voiceLanguage,
       weeklyReviewContext: params.weeklyReviewContext,
       ...serializeWorkspacePayload(params),
@@ -380,5 +410,93 @@ export const aiApi = {
     productivity?: ProductivityMetrics;
   }): Promise<{ review: WeeklyReviewReport }> {
     return postAi('/api/ai/weekly-review', serializeWorkspacePayload(params));
+  },
+};
+
+export const aiSettingsApi = {
+  async getState(): Promise<AiProviderManagerState> {
+    return requestAi<AiProviderManagerState>('GET', '/api/ai/keys');
+  },
+
+  async testKey(params: {
+    provider: ActiveAiProviderId;
+    apiKey: string;
+  }): Promise<{ test: AiKeyTestResult }> {
+    return requestAi<{ test: AiKeyTestResult }>('POST', '/api/ai/keys', {
+      action: 'test',
+      provider: params.provider,
+      apiKey: params.apiKey,
+    });
+  },
+
+  async testSavedKey(keyId: string): Promise<{ test: AiKeyTestResult; key: MaskedAiProviderKey }> {
+    return requestAi<{ test: AiKeyTestResult; key: MaskedAiProviderKey }>('POST', '/api/ai/keys', {
+      action: 'test_saved',
+      keyId,
+    });
+  },
+
+  async addKey(params: {
+    provider: ActiveAiProviderId;
+    label: string;
+    apiKey: string;
+    verifyBeforeSave?: boolean;
+  }): Promise<{ key: MaskedAiProviderKey }> {
+    return requestAi<{ key: MaskedAiProviderKey }>('POST', '/api/ai/keys', {
+      action: 'create',
+      provider: params.provider,
+      label: params.label,
+      apiKey: params.apiKey,
+      verifyBeforeSave: params.verifyBeforeSave ?? true,
+    });
+  },
+
+  async updateKey(params: {
+    keyId: string;
+    label?: string;
+    enabled?: boolean;
+    apiKey?: string;
+    verifyBeforeSave?: boolean;
+  }): Promise<{ key: MaskedAiProviderKey }> {
+    return requestAi<{ key: MaskedAiProviderKey }>('PATCH', '/api/ai/keys', {
+      keyId: params.keyId,
+      ...(params.label !== undefined ? { label: params.label } : {}),
+      ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+      ...(params.apiKey !== undefined ? { apiKey: params.apiKey } : {}),
+      ...(params.verifyBeforeSave !== undefined
+        ? { verifyBeforeSave: params.verifyBeforeSave }
+        : {}),
+    });
+  },
+
+  async deleteKey(keyId: string): Promise<{ ok: boolean; id: string }> {
+    return requestAi<{ ok: boolean; id: string }>('DELETE', '/api/ai/keys', { keyId });
+  },
+
+  async saveSettings(settings: {
+    primaryProvider: ActiveAiProviderId;
+    primaryKeyId: string | null;
+    primaryModel: string;
+    fallbackChain: AiFallbackEntry[];
+    voiceProvider: ActiveAiProviderId;
+    voiceKeyId: string | null;
+    voiceModel: string;
+    allowLegacyFallback: boolean;
+  }): Promise<{ settings: AiProviderSettings }> {
+    return requestAi<{ settings: AiProviderSettings }>('PUT', '/api/ai/config', settings);
+  },
+
+  async listModels(params: {
+    provider: ActiveAiProviderId;
+    keyId?: string | null;
+  }): Promise<{ provider: ActiveAiProviderId; models: AiModelInfo[]; source: 'live' | 'catalog' }> {
+    return requestAi<{
+      provider: ActiveAiProviderId;
+      models: AiModelInfo[];
+      source: 'live' | 'catalog';
+    }>('POST', '/api/ai/models', {
+      provider: params.provider,
+      ...(params.keyId ? { keyId: params.keyId } : {}),
+    });
   },
 };

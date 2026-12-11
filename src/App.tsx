@@ -9,6 +9,7 @@ import type { LibraryState } from './components/LibraryView.tsx';
 import { OfflineIndicator } from './components/PWAInstallButton.tsx';
 import { TopBar } from './components/TopBar.tsx';
 
+import { useChatHistory } from './hooks/useChatHistory.ts';
 import { useNotifications } from './hooks/useNotifications.ts';
 import { useTheme } from './hooks/useTheme.ts';
 import { aiApi } from './lib/api.ts';
@@ -29,7 +30,6 @@ import { computeProductivityMetrics, getTodayYmd } from './lib/productivity.ts';
 import { supabase } from './lib/supabase.ts';
 import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
 import type {
-  AiChatMessage,
   AiRecommendation,
   CategoryIconName,
   Habit,
@@ -119,9 +119,10 @@ export default function App() {
   const [aiInitialTab, setAiInitialTab] = useState<'chat' | 'recommendations'>('chat');
   const [aiWeeklyContext, setAiWeeklyContext] = useState<string | null>(null);
   const [insightsSection, setInsightsSection] = useState<InsightsSection>('productivity');
-  const [chatMessages, setChatMessages] = useState<AiChatMessage[]>([]);
-  const [chatLoading, setChatLoading] = useState(false);
-  const [chatError, setChatError] = useState<string | null>(null);
+  const chatHistory = useChatHistory({
+    userId: authUser?.id ?? null,
+    enabled: aiOpen,
+  });
 
   const [habits, setHabits] = useState<Habit[]>([]);
   const [habitLogs, setHabitLogs] = useState<HabitLog[]>([]);
@@ -246,7 +247,6 @@ export default function App() {
         setHabits([]);
         setHabitLogs([]);
         setRecommendations([]);
-        setChatMessages([]);
         setWeeklyReview(null);
         setAiOpen(false);
         setAiWeeklyContext(null);
@@ -1006,7 +1006,6 @@ export default function App() {
     setHabits([]);
     setHabitLogs([]);
     setRecommendations([]);
-    setChatMessages([]);
     setWeeklyReview(null);
     resetToHomeHistory();
   };
@@ -1023,55 +1022,24 @@ export default function App() {
     [recommendations],
   );
 
-  // Kova AI Chat handler
+  // Kova AI Chat handler (persistent, paginated, rolling-summary history)
   const handleSendAiMessage = useCallback(
     async (rawText: string) => {
       const ws = workspaceRef.current;
       if (!ws) return;
-      const cleaned = rawText.trim();
-      if (!cleaned) return;
-
-      const userMsg: AiChatMessage = {
-        id: `u-${Date.now()}`,
-        role: 'user',
-        content: cleaned,
-        createdAt: new Date().toISOString(),
-      };
-      const priorHistory = chatMessages;
-      setChatMessages((prev) => [...prev, userMsg]);
-      setChatLoading(true);
-      setChatError(null);
-
-      try {
-        const { reply } = await aiApi.chat({
-          message: cleaned,
-          history: priorHistory,
-          displayName: ws.profile.displayName,
-          timezone: ws.profile.timezone || 'Asia/Kolkata',
-          voiceLanguage: ws.profile.voiceLanguage || 'auto',
-          categories: ws.categories,
-          items: ws.items,
-          habits,
-          habitLogs,
-          productivity: productivityMetrics,
-          weeklyReviewContext: aiWeeklyContext || undefined,
-        });
-        const assistantMsg: AiChatMessage = {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          content: reply,
-          createdAt: new Date().toISOString(),
-        };
-        setChatMessages((prev) => [...prev, assistantMsg]);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Kova AI could not respond right now.';
-        setChatError(msg);
-        throw err;
-      } finally {
-        setChatLoading(false);
-      }
+      await chatHistory.sendMessage(rawText, {
+        displayName: ws.profile.displayName,
+        timezone: ws.profile.timezone || 'Asia/Kolkata',
+        voiceLanguage: ws.profile.voiceLanguage || 'auto',
+        categories: ws.categories,
+        items: ws.items,
+        habits,
+        habitLogs,
+        productivity: productivityMetrics,
+        weeklyReviewContext: aiWeeklyContext || undefined,
+      });
     },
-    [chatMessages, habits, habitLogs, productivityMetrics, aiWeeklyContext],
+    [chatHistory.sendMessage, habits, habitLogs, productivityMetrics, aiWeeklyContext],
   );
 
   // Proactive Recommendations handlers
@@ -1582,19 +1550,31 @@ export default function App() {
             profile={workspace.profile}
             categories={workspace.categories}
             items={workspace.items}
-            messages={chatMessages}
-            chatLoading={chatLoading}
-            chatError={chatError}
+            conversations={chatHistory.conversations}
+            hasMoreConversations={chatHistory.hasMoreConversations}
+            conversationsLoading={chatHistory.conversationsLoading}
+            loadingMoreConversations={chatHistory.loadingMoreConversations}
+            activeConversation={chatHistory.activeConversation}
+            messages={chatHistory.messages}
+            hasMoreMessages={chatHistory.hasMoreMessages}
+            messagesLoading={chatHistory.messagesLoading}
+            loadingMoreMessages={chatHistory.loadingMoreMessages}
+            chatLoading={chatHistory.sending}
+            chatError={chatHistory.error}
+            lastFailedPrompt={chatHistory.lastFailedPrompt}
             weeklyReviewContext={aiWeeklyContext}
             recommendations={recommendations}
             recommendationsLoading={recommendationsLoading}
             recommendationsError={recommendationsError}
             onClose={closeAiAssistant}
+            onSelectConversation={chatHistory.selectConversation}
+            onLoadMoreConversations={chatHistory.loadMoreConversations}
+            onLoadOlderMessages={chatHistory.loadOlderMessages}
+            onNewChat={chatHistory.startNewChat}
+            onRenameConversation={chatHistory.renameConversation}
+            onDeleteConversation={chatHistory.deleteConversation}
+            onClearAllHistory={chatHistory.clearAllHistory}
             onSendMessage={handleSendAiMessage}
-            onClearChat={() => {
-              setChatMessages([]);
-              setChatError(null);
-            }}
             onClearWeeklyContext={() => setAiWeeklyContext(null)}
             onRefreshRecommendations={handleRefreshRecommendations}
             onApplyRecommendation={handleApplyRecommendation}

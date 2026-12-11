@@ -203,10 +203,24 @@ export interface AiRecommendation {
   appliedAt?: string | null;
 }
 
+export interface AiConversation {
+  id: string;
+  userId: string;
+  title: string;
+  summary: string;
+  summaryMessageCount: number;
+  messageCount: number;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AiChatMessage {
   id: string;
+  conversationId?: string;
   role: 'user' | 'assistant';
   content: string;
+  clientMessageId?: string | null;
   createdAt: string;
 }
 
@@ -260,3 +274,98 @@ export interface ProductivityMetrics {
   factors: ProductivityFactor[];
   last7Days: DailyActivityPoint[];
 }
+
+// =========================================================================
+// Multi-Provider AI & Encrypted API Key Manager Types
+// =========================================================================
+
+export type AiProviderId = 'gemini' | 'openai' | 'openrouter' | 'anthropic' | 'deepseek';
+export type ActiveAiProviderId = 'gemini' | 'openai';
+
+export type AiKeyStatus =
+  | 'connected'
+  | 'invalid'
+  | 'quota_exceeded'
+  | 'rate_limited'
+  | 'error'
+  | 'disabled';
+
+export interface MaskedAiProviderKey {
+  id: string;
+  provider: ActiveAiProviderId;
+  label: string;
+  maskedKey: string;
+  enabled: boolean;
+  status: AiKeyStatus;
+  lastTestedAt: string | null;
+  lastUsedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiFallbackEntry {
+  id: string;
+  provider: ActiveAiProviderId;
+  keyId: string | null;
+  model: string;
+  enabled: boolean;
+}
+
+export interface AiProviderSettings {
+  primaryProvider: ActiveAiProviderId;
+  primaryKeyId: string | null;
+  primaryModel: string;
+  fallbackChain: AiFallbackEntry[];
+  voiceProvider: ActiveAiProviderId;
+  voiceKeyId: string | null;
+  voiceModel: string;
+  allowLegacyFallback: boolean;
+  updatedAt: string | null;
+}
+
+export interface AiModelInfo {
+  id: string;
+  provider: ActiveAiProviderId;
+  displayName: string;
+  supportsChat: boolean;
+  supportsJson: boolean;
+  supportsAudio: boolean;
+  availability: 'verified' | 'supported';
+  pricingPer1M: { input: number; output: number } | null;
+}
+
+export interface AiUsageRecord {
+  id: string;
+  provider: ActiveAiProviderId;
+  model: string;
+  requestCount: number;
+  successCount: number;
+  errorCount: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  tokenReportedRequests: number;
+  estimatedCostUsd: number | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  updatedAt: string;
+}
+
+export interface AiProviderManagerState {
+  keys: MaskedAiProviderKey[];
+  settings: AiProviderSettings;
+  usage: AiUsageRecord[];
+  encryptionConfigured: boolean;
+  legacyGeminiConfigured: boolean;
+  tablesReady: boolean;
+}
+
+export interface AiKeyTestResult {
+  valid: boolean;
+  provider: ActiveAiProviderId;
+  status: AiKeyStatus;
+  message: string;
+  availableModels: AiModelInfo[];
+}
+

@@ -11,7 +11,10 @@ import type {
   VoiceLanguage,
   WeeklyReviewReport,
 } from '../src/shared/types.ts';
-import { getAiProvider } from './aiProvider.ts';
+import {
+  createLegacyGeminiRunner,
+  type AiExecutionRunner,
+} from './aiProvider.ts';
 
 export interface PromptCategory {
   id: string;
@@ -64,8 +67,8 @@ export async function transcribeMultilingualAudio(
   base64Audio: string,
   mimeType: string,
   preferredLanguage: VoiceLanguage,
+  runner: AiExecutionRunner = createLegacyGeminiRunner(),
 ): Promise<string> {
-  const provider = getAiProvider();
   const langHint =
     preferredLanguage === 'hi'
       ? 'The speaker is likely speaking Hindi or Hinglish.'
@@ -73,11 +76,13 @@ export async function transcribeMultilingualAudio(
         ? 'The speaker is likely speaking English.'
         : 'The speaker may speak English, Hindi, or Hinglish (Hindi mixed with English words). Preserve natural phrasing accurately (use Latin script for Hinglish/English and Devanagari or clean Hinglish for Hindi).';
 
-  return provider.transcribeAudio({
+  const result = await runner.transcribeAudio({
     base64Audio,
     mimeType,
+    languageHint: preferredLanguage === 'hi' || preferredLanguage === 'en' ? preferredLanguage : undefined,
     prompt: `Transcribe this voice command verbatim without adding commentary. ${langHint} Keep brand names like YouTube, iQOO, OnePlus, GROVITY accurate.`,
   });
+  return result.text;
 }
 
 function getLocalDateParts(nowIso: string, timezone: string): {
@@ -125,17 +130,100 @@ function getLocalDateParts(nowIso: string, timezone: string): {
   }
 }
 
+export const CHAT_CONTEXT_WINDOW = 15;
+const MAX_CHAT_WORKSPACE_ITEMS = 60;
+
+export function selectRelevantChatItems(
+  items: PromptItem[],
+  categories: PromptCategory[],
+  message: string,
+  nowIso: string,
+  maxItems = MAX_CHAT_WORKSPACE_ITEMS,
+): PromptItem[] {
+  if (items.length <= maxItems) return items;
+
+  const nowMs = Date.parse(nowIso) || Date.now();
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  const categoryById = new Map(categories.map((c) => [c.id, c.name.toLowerCase()]));
+
+  const stopWords = new Set([
+    'the', 'and', 'for', 'with', 'that', 'this', 'what', 'when', 'where', 'which',
+    'have', 'from', 'your', 'about', 'into', 'are', 'was', 'were', 'will', 'can',
+    'should', 'could', 'would', 'mera', 'meri', 'mere', 'kya', 'hai', 'hain', 'mein',
+  ]);
+
+  const keywords = Array.from(
+    new Set(
+      message
+        .toLowerCase()
+        .replace(/[^a-z0-9\u0900-\u097f\s]+/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !stopWords.has(w)),
+    ),
+  ).slice(0, 12);
+
+  const scored = items.map((item, idx) => {
+    let score = 0;
+    const catName = categoryById.get(item.categoryId) || '';
+    const titleLower = item.title.toLowerCase();
+    const descLower = (item.description || '').toLowerCase();
+
+    if (keywords.length > 0) {
+      let keywordHits = 0;
+      for (const kw of keywords) {
+        if (titleLower.includes(kw) || catName.includes(kw) || descLower.includes(kw)) {
+          keywordHits += 1;
+        }
+      }
+      if (keywordHits > 0) {
+        score += 50 + Math.min(30, keywordHits * 10);
+      }
+    }
+
+    if (item.status === 'pending') {
+      score += 12;
+      if (item.dueAt) {
+        const dueMs = Date.parse(item.dueAt);
+        if (!Number.isNaN(dueMs)) {
+          if (dueMs < nowMs) {
+            score += 40; // Always prioritize overdue tasks
+          } else if (dueMs - nowMs <= sevenDaysMs) {
+            score += 30; // Upcoming 7-day deadlines
+          } else {
+            score += 10;
+          }
+        }
+      }
+      if (item.isFavourite) score += 18;
+    } else if (item.completedAt) {
+      const doneMs = Date.parse(item.completedAt);
+      if (!Number.isNaN(doneMs) && nowMs - doneMs <= sevenDaysMs) {
+        score += 14; // Recently completed items for weekly progress questions
+      }
+    }
+
+    // Small recency tie-breaker preserving original order for equal priority
+    score += Math.max(0, 5 - idx * 0.02);
+    return { item, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, maxItems).map((s) => s.item);
+}
+
 function serializeWorkspaceContext(params: {
   displayName?: string;
   timezone: string;
   nowIso: string;
   categories: PromptCategory[];
   items: PromptItem[];
+  displayItems?: PromptItem[];
   habits?: PromptHabit[];
   productivity?: PromptProductivitySummary;
 }): string {
   const { localFormatted, weekday, isoOffset } = getLocalDateParts(params.nowIso, params.timezone);
   const categoryById = new Map(params.categories.map((c) => [c.id, c.name]));
+  const itemsToList = params.displayItems ?? params.items.slice(0, 120);
 
   const catLines = params.categories.map((c) => {
     const pendingCount = params.items.filter(
@@ -145,7 +233,7 @@ function serializeWorkspaceContext(params: {
     return `- "${c.name}" (id=${c.id}, pending=${pendingCount}, total=${totalCount}${c.isSystemInbox ? ', systemInbox=true' : ''})`;
   });
 
-  const itemLines = params.items.slice(0, 120).map((item) => {
+  const itemLines = itemsToList.map((item) => {
     const cat = categoryById.get(item.categoryId) ?? 'Inbox';
     const fav = item.isFavourite ? ' [FAV]' : '';
     const desc = item.description ? ` | note="${item.description.slice(0, 90)}"` : '';
@@ -174,22 +262,24 @@ ${prodSummary}
 Categories (${params.categories.length}):
 ${catLines.join('\n') || '(None)'}
 
-Items (${params.items.length} total, showing up to 120):
+Items (${params.items.length} total, showing ${itemsToList.length} prioritized):
 ${itemLines.join('\n') || '(No items yet)'}
 
 Tracked Habits (${habitLines.length}):
 ${habitLines.join('\n') || '(No habits tracked yet)'}`;
 }
 
-export async function interpretNaturalCommand(params: {
-  transcript: string;
-  categories: PromptCategory[];
-  recentItems: PromptItem[];
-  timezone: string;
-  voiceLanguage: VoiceLanguage;
-  clientNowIso?: string;
-}): Promise<VoiceInterpretationResult> {
-  const provider = getAiProvider();
+export async function interpretNaturalCommand(
+  params: {
+    transcript: string;
+    categories: PromptCategory[];
+    recentItems: PromptItem[];
+    timezone: string;
+    voiceLanguage: VoiceLanguage;
+    clientNowIso?: string;
+  },
+  runner: AiExecutionRunner = createLegacyGeminiRunner(),
+): Promise<VoiceInterpretationResult> {
   const nowIso = params.clientNowIso || new Date().toISOString();
   const { localFormatted, weekday, isoOffset } = getLocalDateParts(nowIso, params.timezone);
 
@@ -222,7 +312,7 @@ CRITICAL RULES:
 7. Set confidence="high" whenever the core action/title is clear. ONLY set confidence="low" and provide a short clarificationQuestion (max 12 words) when genuinely ambiguous.
 8. Detect recurrence accurately: "every day / roz / daily" -> "daily"; "every week / har hafte / weekly" -> "weekly"; "every month / har mahine / monthly" -> "monthly"; "every N days" -> "custom" with recurrenceIntervalDays=N; otherwise "none".`;
 
-  const rawText = await provider.generateText({
+  const rawResult = await runner.generateText({
     systemInstruction,
     contents: params.transcript,
     thinkingLevel: ThinkingLevel.LOW,
@@ -309,7 +399,7 @@ CRITICAL RULES:
 
   let parsed: Omit<VoiceInterpretationResult, 'transcript'>;
   try {
-    parsed = JSON.parse(rawText || '{}') as Omit<VoiceInterpretationResult, 'transcript'>;
+    parsed = JSON.parse(rawResult.text || '{}') as Omit<VoiceInterpretationResult, 'transcript'>;
   } catch {
     return {
       intent: 'clarify',
@@ -350,46 +440,128 @@ CRITICAL RULES:
 // 1. CONVERSATIONAL PERSONAL AI ASSISTANT (Chat with real Kova context)
 // =========================================================================
 
-export async function chatWithKovaAssistant(params: {
-  message: string;
-  history: ChatTurnInput[];
-  displayName?: string;
-  timezone: string;
-  voiceLanguage: VoiceLanguage;
-  categories: PromptCategory[];
-  items: PromptItem[];
-  habits?: PromptHabit[];
-  productivity?: PromptProductivitySummary;
-  weeklyReviewContext?: string;
-  clientNowIso?: string;
-}): Promise<{ reply: string }> {
-  const provider = getAiProvider();
+async function summarizeConversationSegment(
+  existingSummary: string,
+  olderMessages: ChatTurnInput[],
+  runner: AiExecutionRunner,
+): Promise<string> {
+  const transcript = olderMessages
+    .slice(0, 12)
+    .map((m) => `${m.role === 'user' ? 'User' : 'Kova'}: ${m.content.trim().slice(0, 600)}`)
+    .join('\n');
+
+  const prompt = `${
+    existingSummary.trim()
+      ? `Existing summary of earlier turns:\n${existingSummary.trim()}\n\n`
+      : ''
+  }Additional earlier turns to fold into the summary:\n${transcript}\n\nWrite an updated compact summary (maximum 110 words).`;
+
+  const result = await runner.generateText({
+    systemInstruction:
+      'You compress earlier chat turns into a compact factual memory summary for Kova Personal AI Assistant. Keep only user goals, decisions, preferences, and concrete topics discussed in this chat. Plain text only, maximum 110 words, no headings, no em-dashes, no invented facts.',
+    contents: prompt,
+    thinkingLevel: ThinkingLevel.LOW,
+  });
+
+  return result.text.trim().slice(0, 1100);
+}
+
+export async function chatWithKovaAssistant(
+  params: {
+    message: string;
+    history: ChatTurnInput[];
+    conversationSummary?: string;
+    olderMessagesToSummarize?: ChatTurnInput[];
+    displayName?: string;
+    timezone: string;
+    voiceLanguage: VoiceLanguage;
+    categories: PromptCategory[];
+    items: PromptItem[];
+    habits?: PromptHabit[];
+    productivity?: PromptProductivitySummary;
+    weeklyReviewContext?: string;
+    clientNowIso?: string;
+  },
+  runner: AiExecutionRunner = createLegacyGeminiRunner(),
+): Promise<{
+  reply: string;
+  updatedSummary?: string | null;
+  provider?: string;
+  model?: string;
+  fallbackUsed?: boolean;
+}> {
   const nowIso = params.clientNowIso || new Date().toISOString();
+  const prioritizedItems = selectRelevantChatItems(
+    params.items,
+    params.categories,
+    params.message,
+    nowIso,
+  );
   const workspaceSnapshot = serializeWorkspaceContext({
     displayName: params.displayName,
     timezone: params.timezone,
     nowIso,
     categories: params.categories,
     items: params.items,
+    displayItems: prioritizedItems,
     habits: params.habits,
     productivity: params.productivity,
   });
 
-  const systemInstruction = `You are Kova, a sharp, friendly, proactive Personal AI Assistant.
-You know the user's real tasks, ideas, notes, reminders, categories, habits, and recorded productivity data below.
+  // Maintain a compact rolling summary only when older messages roll out of the 15-message window
+  let effectiveSummary = params.conversationSummary?.trim() || '';
+  let updatedSummary: string | null = null;
 
-${workspaceSnapshot}
-${params.weeklyReviewContext ? `\nLatest Weekly Review Context:\n${params.weeklyReviewContext}` : ''}
+  if (params.olderMessagesToSummarize && params.olderMessagesToSummarize.length > 0) {
+    try {
+      const compressed = await summarizeConversationSegment(
+        effectiveSummary,
+        params.olderMessagesToSummarize,
+        runner,
+      );
+      if (compressed) {
+        effectiveSummary = compressed;
+        updatedSummary = compressed;
+      }
+    } catch {
+      // Never block the user's chat reply if background summary compression fails
+    }
+  }
 
-RULES:
-1. Answer strictly using the user's actual Kova data above. NEVER invent tasks, fake dates, or fabricated stats. If there is no matching data, say so clearly and helpfully.
-2. Reply naturally in the same language the user used (English, Hindi, or Hinglish). Keep responses concise, scannable, warm, and genuinely useful (short paragraphs or compact bullet points using "-" hyphens, never em-dashes).
-3. When listing matching tasks/ideas, mention their category and due date if present.
-4. When asked for focus or workflow advice, give concrete priorities based on overdue items, upcoming deadlines, category load, and habit streaks.
-5. Never claim you already modified or deleted items - remind the user they can apply changes via Quick Capture or Recommendations.`;
+  const sections: string[] = [
+    'You are Kova, a sharp, friendly, proactive Personal AI Assistant.',
+    'Keep workspace facts and conversation memory strictly grounded in the sections below.',
+    '',
+    '=== KOVA WORKSPACE CONTEXT ===',
+    workspaceSnapshot,
+  ];
+
+  if (params.weeklyReviewContext?.trim()) {
+    sections.push('', '=== WEEKLY REVIEW CONTEXT ===', params.weeklyReviewContext.trim());
+  }
+
+  if (effectiveSummary) {
+    sections.push(
+      '',
+      '=== EARLIER CONVERSATION SUMMARY (THIS CHAT ONLY) ===',
+      effectiveSummary,
+    );
+  }
+
+  sections.push(
+    '',
+    'RULES:',
+    '1. Answer strictly using the user\'s actual Kova workspace data and this conversation\'s context above. NEVER invent tasks, fake dates, or fabricated stats. If there is no matching data, say so clearly and helpfully.',
+    '2. Reply naturally in the same language the user used (English, Hindi, or Hinglish). Keep responses concise, scannable, warm, and genuinely useful (short paragraphs or compact bullet points using "-" hyphens, never em-dashes).',
+    '3. When listing matching tasks/ideas, mention their category and due date if present.',
+    '4. When asked for focus or workflow advice, give concrete priorities based on overdue items, upcoming deadlines, category load, and habit streaks.',
+    '5. Never claim you already modified or deleted items - remind the user they can apply changes via Quick Capture or Recommendations.',
+  );
+
+  const systemInstruction = sections.join('\n');
 
   const turns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-  for (const h of params.history.slice(-10)) {
+  for (const h of params.history.slice(-CHAT_CONTEXT_WINDOW)) {
     const text = h.content.trim();
     if (!text) continue;
     const role: 'user' | 'model' = h.role === 'assistant' ? 'model' : 'user';
@@ -411,14 +583,18 @@ RULES:
     turns.push({ role: 'user', parts: [{ text: latestMessage }] });
   }
 
-  const reply = await provider.generateText({
+  const result = await runner.generateText({
     systemInstruction,
     contents: turns,
     thinkingLevel: ThinkingLevel.LOW,
   });
 
   return {
-    reply: reply || 'I could not generate a response right now. Please try asking again.',
+    reply: result.text || 'I could not generate a response right now. Please try asking again.',
+    ...(updatedSummary ? { updatedSummary } : {}),
+    provider: result.provider,
+    model: result.model,
+    fallbackUsed: result.fallbackUsed,
   };
 }
 
@@ -618,22 +794,24 @@ function normalizeRecommendation(
   };
 }
 
-export async function generateProactiveRecommendations(params: {
-  displayName?: string;
-  timezone: string;
-  categories: PromptCategory[];
-  items: PromptItem[];
-  habits?: PromptHabit[];
-  productivity?: PromptProductivitySummary;
-  dismissedTitles?: string[];
-  clientNowIso?: string;
-}): Promise<{ recommendations: AiRecommendation[] }> {
+export async function generateProactiveRecommendations(
+  params: {
+    displayName?: string;
+    timezone: string;
+    categories: PromptCategory[];
+    items: PromptItem[];
+    habits?: PromptHabit[];
+    productivity?: PromptProductivitySummary;
+    dismissedTitles?: string[];
+    clientNowIso?: string;
+  },
+  runner: AiExecutionRunner = createLegacyGeminiRunner(),
+): Promise<{ recommendations: AiRecommendation[] }> {
   // Never waste an AI call or fabricate recommendations if the user has virtually no data
   if (params.items.length < 2 && params.categories.length <= 6 && (params.habits?.length ?? 0) === 0) {
     return { recommendations: [] };
   }
 
-  const provider = getAiProvider();
   const nowIso = params.clientNowIso || new Date().toISOString();
   const { isoOffset } = getLocalDateParts(nowIso, params.timezone);
   const workspaceSnapshot = serializeWorkspaceContext({
@@ -666,7 +844,7 @@ STRICT QUALITY RULES:
 4. Keep titles crisp (max 10 words), explanations clear and concise, and use "-" hyphens (never em-dashes).
 5. Mark isDestructive=true whenever an action deletes items or merges/removes categories.`;
 
-  const rawText = await provider.generateText({
+  const rawResult = await runner.generateText({
     systemInstruction,
     contents: 'Analyze my current Kova workspace and return only truly actionable recommendations.',
     thinkingLevel: ThinkingLevel.MEDIUM,
@@ -686,7 +864,7 @@ STRICT QUALITY RULES:
   const itemTitleById = new Map(params.items.map((i) => [i.id, i.title]));
 
   try {
-    const parsed = JSON.parse(rawText || '{}') as { recommendations?: unknown[] };
+    const parsed = JSON.parse(rawResult.text || '{}') as { recommendations?: unknown[] };
     const list = Array.isArray(parsed.recommendations) ? parsed.recommendations : [];
     const normalized: AiRecommendation[] = [];
     for (const entry of list.slice(0, 5)) {
@@ -708,15 +886,17 @@ STRICT QUALITY RULES:
 // 3. "ASK AI" RECOMMENDATION REFINEMENT (Natural language edits before Apply)
 // =========================================================================
 
-export async function refineRecommendationWithAi(params: {
-  recommendation: AiRecommendation;
-  instruction: string;
-  timezone: string;
-  categories: PromptCategory[];
-  items: PromptItem[];
-  clientNowIso?: string;
-}): Promise<{ recommendation: AiRecommendation; assistantNote: string }> {
-  const provider = getAiProvider();
+export async function refineRecommendationWithAi(
+  params: {
+    recommendation: AiRecommendation;
+    instruction: string;
+    timezone: string;
+    categories: PromptCategory[];
+    items: PromptItem[];
+    clientNowIso?: string;
+  },
+  runner: AiExecutionRunner = createLegacyGeminiRunner(),
+): Promise<{ recommendation: AiRecommendation; assistantNote: string }> {
   const nowIso = params.clientNowIso || new Date().toISOString();
   const { isoOffset } = getLocalDateParts(nowIso, params.timezone);
   const workspaceSnapshot = serializeWorkspaceContext({
@@ -741,7 +921,7 @@ RULES:
 3. Mark isDestructive=true if any action merges/deletes categories or deletes items.
 4. Provide a short 1-sentence assistantNote explaining what you updated in the proposal.`;
 
-  const rawText = await provider.generateText({
+  const rawResult = await runner.generateText({
     systemInstruction,
     contents: `User refinement request: ${params.instruction}`,
     thinkingLevel: ThinkingLevel.LOW,
@@ -758,7 +938,7 @@ RULES:
   const validItemIds = new Set(params.items.map((i) => i.id));
   const itemTitleById = new Map(params.items.map((i) => [i.id, i.title]));
 
-  const parsed = JSON.parse(rawText || '{}') as {
+  const parsed = JSON.parse(rawResult.text || '{}') as {
     assistantNote?: string;
     recommendation?: Record<string, unknown>;
   };
@@ -789,16 +969,18 @@ RULES:
 // 4. AI WEEKLY REVIEW (Grounded strictly in recorded weekly data)
 // =========================================================================
 
-export async function generateWeeklyReview(params: {
-  displayName?: string;
-  timezone: string;
-  categories: PromptCategory[];
-  items: PromptItem[];
-  habits?: PromptHabit[];
-  productivity?: PromptProductivitySummary;
-  clientNowIso?: string;
-}): Promise<{ review: WeeklyReviewReport }> {
-  const provider = getAiProvider();
+export async function generateWeeklyReview(
+  params: {
+    displayName?: string;
+    timezone: string;
+    categories: PromptCategory[];
+    items: PromptItem[];
+    habits?: PromptHabit[];
+    productivity?: PromptProductivitySummary;
+    clientNowIso?: string;
+  },
+  runner: AiExecutionRunner = createLegacyGeminiRunner(),
+): Promise<{ review: WeeklyReviewReport }> {
   const nowIso = params.clientNowIso || new Date().toISOString();
   const workspaceSnapshot = serializeWorkspaceContext({
     displayName: params.displayName,
@@ -829,7 +1011,7 @@ STRICT RULES:
    - keyIdeas: up to 4 notable ideas captured recently
    - nextWeekPriorities: 3 concrete, realistic priorities for next week`;
 
-  const rawText = await provider.generateText({
+  const rawResult = await runner.generateText({
     systemInstruction,
     contents: 'Generate my concise AI Weekly Review based on my real Kova data.',
     thinkingLevel: ThinkingLevel.LOW,
@@ -871,7 +1053,7 @@ STRICT RULES:
     },
   });
 
-  const parsed = JSON.parse(rawText || '{}') as Omit<WeeklyReviewReport, 'generatedAt'>;
+  const parsed = JSON.parse(rawResult.text || '{}') as Omit<WeeklyReviewReport, 'generatedAt'>;
   return {
     review: {
       generatedAt: nowIso,

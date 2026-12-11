@@ -1,7 +1,17 @@
 import { GoogleGenAI, ThinkingLevel, type Schema } from '@google/genai';
+import type { ActiveAiProviderId, AiKeyStatus, AiModelInfo } from '../src/shared/types.ts';
+import { sanitizeSecretText } from './crypto.ts';
+import {
+  DEFAULT_GEMINI_TEXT_MODEL,
+  DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+  DEFAULT_OPENAI_TEXT_MODEL,
+  DEFAULT_OPENAI_TRANSCRIBE_MODEL,
+  getCatalogModels,
+  inferModelInfo,
+} from './modelCatalog.ts';
 
-export const GEMINI_TEXT_MODEL = 'gemini-4-hydrogen';
-export const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+export const GEMINI_TEXT_MODEL = DEFAULT_GEMINI_TEXT_MODEL;
+export const GEMINI_TRANSCRIBE_MODEL = DEFAULT_GEMINI_TRANSCRIBE_MODEL;
 
 export interface AiGenerateTextRequest {
   systemInstruction?: string;
@@ -15,19 +25,44 @@ export interface AiTranscribeAudioRequest {
   base64Audio: string;
   mimeType: string;
   prompt: string;
+  languageHint?: string;
 }
 
-/**
- * Modular server-side AI Provider abstraction so another provider
- * can be plugged in later without rewriting Kova's domain workflows.
- */
-export interface AiProvider {
-  readonly name: string;
-  generateText(req: AiGenerateTextRequest): Promise<string>;
-  transcribeAudio(req: AiTranscribeAudioRequest): Promise<string>;
+export interface AiUsageMetadata {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
 }
 
-export type AiErrorSource = 'request_validation' | 'supabase' | 'gemini' | 'server';
+export interface AiExecutionResult {
+  text: string;
+  provider: ActiveAiProviderId;
+  model: string;
+  usage: AiUsageMetadata;
+  keyId: string | null;
+  fallbackUsed: boolean;
+}
+
+export interface AiProviderTestOutput {
+  valid: boolean;
+  provider: ActiveAiProviderId;
+  status: AiKeyStatus;
+  message: string;
+  availableModels: AiModelInfo[];
+}
+
+export type AiErrorSource = 'request_validation' | 'supabase' | 'gemini' | 'openai' | 'server';
+
+export type AiFailureCategory =
+  | 'auth_invalid'
+  | 'bad_request'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'timeout'
+  | 'outage'
+  | 'model_not_found'
+  | 'not_configured'
+  | 'internal';
 
 export class AiServiceError extends Error {
   readonly statusCode: number;
@@ -36,6 +71,7 @@ export class AiServiceError extends Error {
   readonly providerCode: string;
   readonly model: string | null;
   readonly sanitizedProviderMessage: string;
+  readonly failureCategory: AiFailureCategory;
 
   constructor(params: {
     statusCode: number;
@@ -44,37 +80,137 @@ export class AiServiceError extends Error {
     providerCode?: string;
     model?: string | null;
     sanitizedProviderMessage?: string;
+    failureCategory?: AiFailureCategory;
   }) {
     super(params.sanitizedProviderMessage || params.userMessage);
     this.name = 'AiServiceError';
     this.statusCode = params.statusCode;
     this.userMessage = params.userMessage;
     this.source = params.source ?? 'gemini';
-    this.providerCode = params.providerCode ?? 'GEMINI_ERROR';
+    this.providerCode = params.providerCode ?? 'AI_PROVIDER_ERROR';
     this.model = params.model ?? null;
-    this.sanitizedProviderMessage = params.sanitizedProviderMessage || params.userMessage;
+    this.sanitizedProviderMessage = sanitizeSecretText(
+      params.sanitizedProviderMessage || params.userMessage,
+    );
+    this.failureCategory = params.failureCategory ?? 'internal';
+  }
+
+  /**
+   * Automatic fallback is ONLY allowed on quota exhaustion, temporary rate limiting,
+   * timeouts, service outages, or unavailable models. Never fallback on invalid keys,
+   * auth failures, or malformed requests.
+   */
+  get isFallbackEligible(): boolean {
+    return (
+      this.failureCategory === 'quota_exhausted' ||
+      this.failureCategory === 'rate_limited' ||
+      this.failureCategory === 'timeout' ||
+      this.failureCategory === 'outage' ||
+      this.failureCategory === 'model_not_found'
+    );
+  }
+
+  get keyStatusImpact(): AiKeyStatus | null {
+    switch (this.failureCategory) {
+      case 'auth_invalid':
+        return 'invalid';
+      case 'quota_exhausted':
+        return 'quota_exceeded';
+      case 'rate_limited':
+        return 'rate_limited';
+      case 'outage':
+      case 'timeout':
+      case 'internal':
+        return 'error';
+      default:
+        return null;
+    }
   }
 }
 
-const GEMINI_TIMEOUT_MS = 22_000;
-
-function sanitizeProviderText(raw: string): string {
-  return raw
-    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
-    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 240);
+export interface AiRouteCandidate {
+  provider: ActiveAiProviderId;
+  model: string;
+  apiKey: string;
+  keyId: string | null;
+  label: string;
+  isLegacyEnv?: boolean;
 }
 
-interface ExtractedProviderError {
+export interface AiExecutionRunner {
+  generateText(req: AiGenerateTextRequest): Promise<AiExecutionResult>;
+  transcribeAudio(req: AiTranscribeAudioRequest): Promise<AiExecutionResult>;
+}
+
+/**
+ * Provider-independent adapter contract.
+ * Extensible for OpenRouter, Claude (Anthropic), and DeepSeek by adding new adapters.
+ */
+export interface AiProviderAdapter {
+  readonly id: ActiveAiProviderId;
+  generateText(params: {
+    apiKey: string;
+    model: string;
+    request: AiGenerateTextRequest;
+  }): Promise<{ text: string; usage: AiUsageMetadata }>;
+  transcribeAudio(params: {
+    apiKey: string;
+    model: string;
+    request: AiTranscribeAudioRequest;
+  }): Promise<{ text: string; usage: AiUsageMetadata }>;
+  testKey(apiKey: string): Promise<AiProviderTestOutput>;
+  listModels(apiKey: string): Promise<AiModelInfo[]>;
+}
+
+const PROVIDER_TIMEOUT_MS = 22_000;
+const KEY_TEST_TIMEOUT_MS = 12_000;
+const MAX_FALLBACK_CANDIDATES = 4;
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  source: ActiveAiProviderId,
+  model: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new AiServiceError({
+          statusCode: 504,
+          userMessage: `${source === 'openai' ? 'OpenAI' : 'Gemini'} took too long to respond. Please try again in a moment.`,
+          source,
+          providerCode: 'DEADLINE_EXCEEDED',
+          model,
+          sanitizedProviderMessage: `${source} request timed out after ${ms}ms`,
+          failureCategory: 'timeout',
+        }),
+      );
+    }, ms);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+// =========================================================================
+// GEMINI PROVIDER ADAPTER (Official @google/genai SDK)
+// =========================================================================
+
+interface ExtractedGeminiError {
   httpStatus: number | null;
   providerCode: string | null;
   message: string;
 }
 
-function extractProviderErrorDetails(err: unknown): ExtractedProviderError {
+function extractGeminiErrorDetails(err: unknown): ExtractedGeminiError {
   const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
   let httpStatus: number | null =
     typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status <= 599
@@ -83,10 +219,14 @@ function extractProviderErrorDetails(err: unknown): ExtractedProviderError {
   let providerCode: string | null =
     typeof errObj?.code === 'string' && errObj.code.trim() ? errObj.code.trim() : null;
 
-  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : String(err || '');
   let extractedMessage = rawMessage;
 
-  // @google/genai ApiError often embeds the upstream JSON payload in err.message
   const jsonStart = rawMessage.indexOf('{');
   if (jsonStart !== -1) {
     try {
@@ -125,75 +265,46 @@ function extractProviderErrorDetails(err: unknown): ExtractedProviderError {
   return {
     httpStatus,
     providerCode,
-    message: sanitizeProviderText(extractedMessage || 'Unknown Gemini provider error'),
+    message: sanitizeSecretText(extractedMessage || 'Unknown Gemini provider error'),
   };
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, model: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return new Promise<T>((resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(
-        new AiServiceError({
-          statusCode: 504,
-          userMessage: 'Kova AI took too long to respond. Please try again in a moment.',
-          source: 'gemini',
-          providerCode: 'DEADLINE_EXCEEDED',
-          model,
-          sanitizedProviderMessage: `Gemini request timed out after ${ms}ms`,
-        }),
-      );
-    }, ms);
-    promise.then(
-      (val) => {
-        if (timer) clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        if (timer) clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
-}
-
-function classifyProviderError(err: unknown, model: string): AiServiceError {
+export function classifyGeminiError(err: unknown, model: string): AiServiceError {
   if (err instanceof AiServiceError) return err;
 
-  const details = extractProviderErrorDetails(err);
+  const details = extractGeminiErrorDetails(err);
   const lower = `${details.providerCode ?? ''} ${details.message}`.toLowerCase();
 
-  // Preserve original HTTP status and error code instead of collapsing errors
   if (
     details.providerCode === 'API_KEY_INVALID' ||
     lower.includes('api_key_invalid') ||
-    lower.includes('api key not valid')
+    lower.includes('api key not valid') ||
+    details.httpStatus === 401
   ) {
     return new AiServiceError({
-      statusCode: details.httpStatus ?? 400,
-      userMessage:
-        'Gemini rejected the configured API key (API_KEY_INVALID). Verify GEMINI_API_KEY in your server environment.',
+      statusCode: 401,
+      userMessage: 'Gemini rejected the API key. Check your key in Settings -> AI Providers.',
       source: 'gemini',
       providerCode: 'API_KEY_INVALID',
       model,
       sanitizedProviderMessage: details.message,
+      failureCategory: 'auth_invalid',
     });
   }
 
   if (
     details.httpStatus === 403 ||
-    details.httpStatus === 401 ||
     details.providerCode === 'PERMISSION_DENIED' ||
     lower.includes('permission_denied')
   ) {
     return new AiServiceError({
-      statusCode: details.httpStatus ?? 403,
-      userMessage:
-        'Gemini API key does not have permission for this model or request (PERMISSION_DENIED).',
+      statusCode: 403,
+      userMessage: 'Gemini API key does not have permission for this model or request.',
       source: 'gemini',
       providerCode: details.providerCode ?? 'PERMISSION_DENIED',
       model,
       sanitizedProviderMessage: details.message,
+      failureCategory: 'auth_invalid',
     });
   }
 
@@ -205,11 +316,12 @@ function classifyProviderError(err: unknown, model: string): AiServiceError {
   ) {
     return new AiServiceError({
       statusCode: 404,
-      userMessage: `Gemini model "${model}" is not available for this API key or API version (NOT_FOUND).`,
+      userMessage: `Gemini model "${model}" is not available for this API key.`,
       source: 'gemini',
       providerCode: details.providerCode ?? 'NOT_FOUND',
       model,
       sanitizedProviderMessage: details.message,
+      failureCategory: 'model_not_found',
     });
   }
 
@@ -217,15 +329,25 @@ function classifyProviderError(err: unknown, model: string): AiServiceError {
     details.httpStatus === 429 ||
     details.providerCode === 'RESOURCE_EXHAUSTED' ||
     lower.includes('resource_exhausted') ||
-    lower.includes('quota')
+    lower.includes('quota') ||
+    lower.includes('rate limit')
   ) {
+    const isDailyQuota =
+      lower.includes('per day') ||
+      lower.includes('daily') ||
+      lower.includes('exceeded your current quota') ||
+      lower.includes('billing') ||
+      lower.includes('free_tier');
     return new AiServiceError({
       statusCode: 429,
-      userMessage: 'Gemini API quota limit reached. Please wait a moment and try again.',
+      userMessage: isDailyQuota
+        ? 'Gemini daily quota reached for this API key.'
+        : 'Gemini temporary rate limit reached. Please wait a moment and try again.',
       source: 'gemini',
-      providerCode: details.providerCode ?? 'RESOURCE_EXHAUSTED',
+      providerCode: isDailyQuota ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
       model,
       sanitizedProviderMessage: details.message,
+      failureCategory: isDailyQuota ? 'quota_exhausted' : 'rate_limited',
     });
   }
 
@@ -243,175 +365,900 @@ function classifyProviderError(err: unknown, model: string): AiServiceError {
       providerCode: code,
       model,
       sanitizedProviderMessage: details.message,
+      failureCategory: 'bad_request',
     });
   }
 
   if (
     details.httpStatus === 503 ||
+    details.httpStatus === 502 ||
     lower.includes('fetch failed') ||
     lower.includes('enotfound') ||
     lower.includes('etimedout') ||
     lower.includes('econnreset') ||
+    lower.includes('unavailable') ||
     lower.includes('network')
   ) {
     return new AiServiceError({
       statusCode: 503,
-      userMessage: 'Could not reach Gemini AI due to a temporary service or network issue. Please try again shortly.',
+      userMessage: 'Gemini is temporarily unavailable due to a service or network issue.',
       source: 'gemini',
       providerCode: details.providerCode ?? 'UNAVAILABLE',
       model,
       sanitizedProviderMessage: details.message,
+      failureCategory: 'outage',
     });
   }
 
   return new AiServiceError({
     statusCode: details.httpStatus && details.httpStatus >= 400 ? details.httpStatus : 500,
-    userMessage: 'Kova AI could not complete that request right now. Please try again.',
+    userMessage: 'Gemini could not complete that request right now.',
     source: 'gemini',
     providerCode: details.providerCode ?? 'INTERNAL_ERROR',
     model,
     sanitizedProviderMessage: details.message,
+    failureCategory: details.httpStatus && details.httpStatus >= 500 ? 'outage' : 'internal',
   });
 }
 
-function isRetryableError(err: unknown): boolean {
-  if (err instanceof AiServiceError && err.statusCode === 504) return false;
-  const details = extractProviderErrorDetails(err);
-  if (details.httpStatus && details.httpStatus >= 400 && details.httpStatus < 500) {
-    return false;
+function createGeminiSdkClient(apiKey: string, apiVersion?: 'v1' | 'v1beta'): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function modelSupportsThinkingConfig(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes('gemini-4') || lower.includes('gemini-2.5') || lower.includes('gemini-3');
+}
+
+export class GeminiProviderAdapter implements AiProviderAdapter {
+  readonly id: ActiveAiProviderId = 'gemini';
+
+  async generateText(params: {
+    apiKey: string;
+    model: string;
+    request: AiGenerateTextRequest;
+  }): Promise<{ text: string; usage: AiUsageMetadata }> {
+    const model = params.model || DEFAULT_GEMINI_TEXT_MODEL;
+    try {
+      return await withTimeout(
+        (async () => {
+          const ai = createGeminiSdkClient(params.apiKey);
+          const response = await ai.models.generateContent({
+            model,
+            contents: params.request.contents,
+            config: {
+              systemInstruction: params.request.systemInstruction,
+              ...(modelSupportsThinkingConfig(model)
+                ? {
+                    thinkingConfig: params.request.thinkingLevel
+                      ? { thinkingLevel: params.request.thinkingLevel }
+                      : { thinkingLevel: ThinkingLevel.LOW },
+                  }
+                : {}),
+              ...(params.request.jsonMode || params.request.responseSchema
+                ? {
+                    responseMimeType: 'application/json',
+                    ...(params.request.responseSchema
+                      ? { responseSchema: params.request.responseSchema }
+                      : {}),
+                  }
+                : {}),
+            },
+          });
+
+          const meta = response.usageMetadata;
+          const inputTokens =
+            typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : null;
+          const outputTokens =
+            typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : null;
+          const totalTokens =
+            typeof meta?.totalTokenCount === 'number'
+              ? meta.totalTokenCount
+              : inputTokens !== null && outputTokens !== null
+                ? inputTokens + outputTokens
+                : null;
+
+          return {
+            text: (response.text ?? '').trim(),
+            usage: { inputTokens, outputTokens, totalTokens },
+          };
+        })(),
+        PROVIDER_TIMEOUT_MS,
+        'gemini',
+        model,
+      );
+    } catch (err) {
+      throw classifyGeminiError(err, model);
+    }
   }
-  const lower = details.message.toLowerCase();
-  return (
-    details.httpStatus === 503 ||
-    details.httpStatus === 502 ||
-    lower.includes('unavailable') ||
-    lower.includes('etimedout') ||
-    lower.includes('econnreset') ||
-    lower.includes('fetch failed')
+
+  async transcribeAudio(params: {
+    apiKey: string;
+    model: string;
+    request: AiTranscribeAudioRequest;
+  }): Promise<{ text: string; usage: AiUsageMetadata }> {
+    const model = params.model || DEFAULT_GEMINI_TRANSCRIBE_MODEL;
+    try {
+      return await withTimeout(
+        (async () => {
+          const apiVersion = model === 'gemini-3.5-transcribe' ? 'v1beta' : undefined;
+          const ai = createGeminiSdkClient(params.apiKey, apiVersion);
+          const cleanMime = params.request.mimeType.split(';')[0].trim() || 'audio/webm';
+          const response = await ai.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: cleanMime,
+                    data: params.request.base64Audio,
+                  },
+                },
+                { text: params.request.prompt },
+              ],
+            },
+          });
+          const meta = response.usageMetadata;
+          const inputTokens =
+            typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : null;
+          const outputTokens =
+            typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : null;
+          return {
+            text: (response.text ?? '').trim(),
+            usage: {
+              inputTokens,
+              outputTokens,
+              totalTokens:
+                typeof meta?.totalTokenCount === 'number' ? meta.totalTokenCount : null,
+            },
+          };
+        })(),
+        PROVIDER_TIMEOUT_MS,
+        'gemini',
+        model,
+      );
+    } catch (err) {
+      throw classifyGeminiError(err, model);
+    }
+  }
+
+  async listModels(apiKey: string): Promise<AiModelInfo[]> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), KEY_TEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+        {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': apiKey,
+          },
+          signal: controller.signal,
+        },
+      );
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => '');
+        throw { status: response.status, message: errBody || `HTTP ${response.status}` };
+      }
+
+      const data = (await response.json()) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+
+      const byId = new Map<string, AiModelInfo>();
+      for (const m of data.models || []) {
+        const methods = m.supportedGenerationMethods || [];
+        if (!methods.includes('generateContent')) continue;
+        const info = inferModelInfo('gemini', m.name || '', m.displayName);
+        if (info) byId.set(info.id, info);
+      }
+
+      // Include maintained defaults if absent from v1beta list (e.g. gemini-4-hydrogen)
+      for (const fallback of getCatalogModels('gemini')) {
+        if (!byId.has(fallback.id)) {
+          byId.set(fallback.id, fallback);
+        }
+      }
+
+      return Array.from(byId.values());
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new AiServiceError({
+          statusCode: 504,
+          userMessage: 'Timed out while validating your Gemini API key.',
+          source: 'gemini',
+          providerCode: 'DEADLINE_EXCEEDED',
+          failureCategory: 'timeout',
+        });
+      }
+      throw classifyGeminiError(err, DEFAULT_GEMINI_TEXT_MODEL);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async testKey(apiKey: string): Promise<AiProviderTestOutput> {
+    try {
+      const models = await this.listModels(apiKey);
+      const verifiedCount = models.filter((m) => m.availability === 'verified').length;
+      return {
+        valid: true,
+        provider: 'gemini',
+        status: 'connected',
+        message:
+          verifiedCount > 0
+            ? `Connected to Google Gemini (${verifiedCount} models verified).`
+            : 'Connected to Google Gemini.',
+        availableModels: models,
+      };
+    } catch (err) {
+      const classified = classifyGeminiError(err, DEFAULT_GEMINI_TEXT_MODEL);
+      return {
+        valid: false,
+        provider: 'gemini',
+        status: classified.keyStatusImpact ?? 'error',
+        message: classified.userMessage,
+        availableModels: getCatalogModels('gemini'),
+      };
+    }
+  }
+}
+
+// =========================================================================
+// OPENAI PROVIDER ADAPTER (Official OpenAI REST API v1)
+// =========================================================================
+
+function convertGeminiSchemaToJsonSchema(schema: Schema): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const rawType = typeof schema.type === 'string' ? schema.type.toLowerCase() : 'object';
+  const typeMap: Record<string, string> = {
+    object: 'object',
+    array: 'array',
+    string: 'string',
+    number: 'number',
+    integer: 'integer',
+    boolean: 'boolean',
+  };
+  const jsonType = typeMap[rawType] || 'string';
+  out.type = schema.nullable ? [jsonType, 'null'] : jsonType;
+
+  if (schema.description) out.description = schema.description;
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    out.enum = schema.nullable ? [...schema.enum, null] : schema.enum;
+  }
+  if (schema.properties && typeof schema.properties === 'object') {
+    const props: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(schema.properties)) {
+      props[key] = convertGeminiSchemaToJsonSchema(val as Schema);
+    }
+    out.properties = props;
+  }
+  if (Array.isArray(schema.required) && schema.required.length > 0) {
+    out.required = schema.required;
+  }
+  if (schema.items) {
+    out.items = convertGeminiSchemaToJsonSchema(schema.items as Schema);
+  }
+  return out;
+}
+
+export function classifyOpenAiError(
+  status: number,
+  bodyText: string,
+  model: string,
+): AiServiceError {
+  let code = 'OPENAI_ERROR';
+  let type = '';
+  let message = bodyText;
+
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { message?: string; type?: string; code?: string };
+    };
+    if (parsed?.error) {
+      if (parsed.error.code) code = String(parsed.error.code);
+      if (parsed.error.type) type = String(parsed.error.type);
+      if (parsed.error.message) message = parsed.error.message;
+    }
+  } catch {
+    // Use plain text fallback
+  }
+
+  const sanitized = sanitizeSecretText(message || `OpenAI HTTP ${status}`);
+  const lower = `${code} ${type} ${sanitized}`.toLowerCase();
+
+  if (status === 401 || code === 'invalid_api_key' || lower.includes('incorrect api key')) {
+    return new AiServiceError({
+      statusCode: 401,
+      userMessage: 'OpenAI rejected the API key. Check your key in Settings -> AI Providers.',
+      source: 'openai',
+      providerCode: 'INVALID_API_KEY',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'auth_invalid',
+    });
+  }
+
+  if (status === 403) {
+    return new AiServiceError({
+      statusCode: 403,
+      userMessage: 'OpenAI API key does not have access to this model or organization.',
+      source: 'openai',
+      providerCode: code || 'FORBIDDEN',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'auth_invalid',
+    });
+  }
+
+  if (status === 404 || code === 'model_not_found' || lower.includes('does not exist')) {
+    return new AiServiceError({
+      statusCode: 404,
+      userMessage: `OpenAI model "${model}" is not available for this API key.`,
+      source: 'openai',
+      providerCode: 'MODEL_NOT_FOUND',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'model_not_found',
+    });
+  }
+
+  if (status === 429) {
+    const isQuotaExhausted =
+      code === 'insufficient_quota' ||
+      type === 'insufficient_quota' ||
+      lower.includes('exceeded your current quota') ||
+      lower.includes('billing') ||
+      lower.includes('hard limit');
+    return new AiServiceError({
+      statusCode: 429,
+      userMessage: isQuotaExhausted
+        ? 'OpenAI quota or billing limit reached for this API key.'
+        : 'OpenAI temporary rate limit reached. Please wait a moment and try again.',
+      source: 'openai',
+      providerCode: isQuotaExhausted ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: isQuotaExhausted ? 'quota_exhausted' : 'rate_limited',
+    });
+  }
+
+  if (status === 400 || status === 422) {
+    return new AiServiceError({
+      statusCode: 400,
+      userMessage: `OpenAI rejected the request (${code}): ${sanitized}`,
+      source: 'openai',
+      providerCode: code || 'BAD_REQUEST',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'bad_request',
+    });
+  }
+
+  if (status >= 500) {
+    return new AiServiceError({
+      statusCode: status === 504 ? 504 : 503,
+      userMessage: 'OpenAI is temporarily experiencing a service outage.',
+      source: 'openai',
+      providerCode: code || 'SERVICE_UNAVAILABLE',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: status === 504 ? 'timeout' : 'outage',
+    });
+  }
+
+  return new AiServiceError({
+    statusCode: status >= 400 ? status : 500,
+    userMessage: 'OpenAI could not complete that request right now.',
+    source: 'openai',
+    providerCode: code || 'OPENAI_ERROR',
+    model,
+    sanitizedProviderMessage: sanitized,
+    failureCategory: 'internal',
+  });
+}
+
+function extensionForAudioMime(mimeType: string): string {
+  const clean = mimeType.split(';')[0].trim().toLowerCase();
+  if (clean.includes('mp4') || clean.includes('m4a')) return 'm4a';
+  if (clean.includes('mpeg') || clean.includes('mp3')) return 'mp3';
+  if (clean.includes('wav')) return 'wav';
+  if (clean.includes('ogg')) return 'ogg';
+  if (clean.includes('flac')) return 'flac';
+  return 'webm';
+}
+
+export class OpenAiProviderAdapter implements AiProviderAdapter {
+  readonly id: ActiveAiProviderId = 'openai';
+
+  async generateText(params: {
+    apiKey: string;
+    model: string;
+    request: AiGenerateTextRequest;
+  }): Promise<{ text: string; usage: AiUsageMetadata }> {
+    const model = params.model || DEFAULT_OPENAI_TEXT_MODEL;
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
+
+    let systemText = params.request.systemInstruction?.trim() || '';
+    const wantsJson = Boolean(params.request.jsonMode || params.request.responseSchema);
+
+    if (params.request.responseSchema) {
+      const jsonSchema = convertGeminiSchemaToJsonSchema(params.request.responseSchema);
+      const schemaDirective = `\n\nRespond ONLY with a valid JSON object strictly matching this JSON Schema:\n${JSON.stringify(jsonSchema)}`;
+      systemText = `${systemText}${schemaDirective}`.trim();
+    } else if (wantsJson && !systemText.toLowerCase().includes('json')) {
+      systemText = `${systemText}\n\nRespond ONLY with valid JSON.`.trim();
+    }
+
+    if (systemText) {
+      messages.push({ role: 'system', content: systemText });
+    }
+
+    if (typeof params.request.contents === 'string') {
+      messages.push({ role: 'user', content: params.request.contents });
+    } else {
+      for (const turn of params.request.contents) {
+        const joined = turn.parts.map((p) => p.text).join('\n').trim();
+        if (!joined) continue;
+        messages.push({
+          role: turn.role === 'model' ? 'assistant' : 'user',
+          content: joined,
+        });
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      model,
+      messages,
+      ...(wantsJson ? { response_format: { type: 'json_object' } } : {}),
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+
+    try {
+      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        throw classifyOpenAiError(response.status, rawText, model);
+      }
+
+      const data = JSON.parse(rawText) as {
+        choices?: Array<{ message?: { content?: string | null } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      };
+
+      const content = data.choices?.[0]?.message?.content?.trim() || '';
+      const inputTokens =
+        typeof data.usage?.prompt_tokens === 'number' ? data.usage.prompt_tokens : null;
+      const outputTokens =
+        typeof data.usage?.completion_tokens === 'number' ? data.usage.completion_tokens : null;
+      const totalTokens =
+        typeof data.usage?.total_tokens === 'number' ? data.usage.total_tokens : null;
+
+      return {
+        text: content,
+        usage: { inputTokens, outputTokens, totalTokens },
+      };
+    } catch (err) {
+      if (err instanceof AiServiceError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new AiServiceError({
+          statusCode: 504,
+          userMessage: 'OpenAI took too long to respond. Please try again in a moment.',
+          source: 'openai',
+          providerCode: 'DEADLINE_EXCEEDED',
+          model,
+          sanitizedProviderMessage: `OpenAI request timed out after ${PROVIDER_TIMEOUT_MS}ms`,
+          failureCategory: 'timeout',
+        });
+      }
+      throw new AiServiceError({
+        statusCode: 503,
+        userMessage: 'Could not reach OpenAI due to a network issue.',
+        source: 'openai',
+        providerCode: 'NETWORK_ERROR',
+        model,
+        sanitizedProviderMessage: sanitizeSecretText(
+          err instanceof Error ? err.message : 'OpenAI network failure',
+        ),
+        failureCategory: 'outage',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async transcribeAudio(params: {
+    apiKey: string;
+    model: string;
+    request: AiTranscribeAudioRequest;
+  }): Promise<{ text: string; usage: AiUsageMetadata }> {
+    const model = params.model || DEFAULT_OPENAI_TRANSCRIBE_MODEL;
+    const cleanMime = params.request.mimeType.split(';')[0].trim() || 'audio/webm';
+    const ext = extensionForAudioMime(cleanMime);
+    const buffer = Buffer.from(params.request.base64Audio, 'base64');
+
+    const form = new FormData();
+    form.append('file', new Blob([buffer], { type: cleanMime }), `voice.${ext}`);
+    form.append('model', model);
+    if (params.request.prompt) {
+      form.append('prompt', params.request.prompt.slice(0, 400));
+    }
+    if (params.request.languageHint === 'en' || params.request.languageHint === 'hi') {
+      form.append('language', params.request.languageHint);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+
+    try {
+      const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        body: form,
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        throw classifyOpenAiError(response.status, rawText, model);
+      }
+
+      const data = JSON.parse(rawText) as {
+        text?: string;
+        usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+      };
+
+      return {
+        text: (data.text || '').trim(),
+        usage: {
+          inputTokens: typeof data.usage?.input_tokens === 'number' ? data.usage.input_tokens : null,
+          outputTokens:
+            typeof data.usage?.output_tokens === 'number' ? data.usage.output_tokens : null,
+          totalTokens: typeof data.usage?.total_tokens === 'number' ? data.usage.total_tokens : null,
+        },
+      };
+    } catch (err) {
+      if (err instanceof AiServiceError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new AiServiceError({
+          statusCode: 504,
+          userMessage: 'OpenAI voice transcription timed out.',
+          source: 'openai',
+          providerCode: 'DEADLINE_EXCEEDED',
+          model,
+          sanitizedProviderMessage: 'OpenAI transcription timed out',
+          failureCategory: 'timeout',
+        });
+      }
+      throw new AiServiceError({
+        statusCode: 503,
+        userMessage: 'Could not reach OpenAI for voice transcription.',
+        source: 'openai',
+        providerCode: 'NETWORK_ERROR',
+        model,
+        sanitizedProviderMessage: sanitizeSecretText(
+          err instanceof Error ? err.message : 'OpenAI transcription network error',
+        ),
+        failureCategory: 'outage',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async listModels(apiKey: string): Promise<AiModelInfo[]> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), KEY_TEST_TIMEOUT_MS);
+    try {
+      const response = await fetch('https://api.openai.com/v1/models', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        throw classifyOpenAiError(response.status, rawText, DEFAULT_OPENAI_TEXT_MODEL);
+      }
+
+      const data = JSON.parse(rawText) as { data?: Array<{ id?: string }> };
+      const byId = new Map<string, AiModelInfo>();
+
+      // Preserve curated ordering first when verified
+      const availableSet = new Set((data.data || []).map((m) => m.id || ''));
+      for (const catalog of getCatalogModels('openai')) {
+        if (availableSet.has(catalog.id)) {
+          byId.set(catalog.id, { ...catalog, availability: 'verified' });
+        }
+      }
+      for (const raw of data.data || []) {
+        if (!raw.id || byId.has(raw.id)) continue;
+        const inferred = inferModelInfo('openai', raw.id);
+        if (inferred) byId.set(inferred.id, inferred);
+      }
+
+      // If OpenAI returned a restricted project list, ensure maintained catalog entries remain visible
+      if (byId.size === 0) {
+        for (const fallback of getCatalogModels('openai')) {
+          byId.set(fallback.id, fallback);
+        }
+      }
+
+      return Array.from(byId.values());
+    } catch (err) {
+      if (err instanceof AiServiceError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new AiServiceError({
+          statusCode: 504,
+          userMessage: 'Timed out while validating your OpenAI API key.',
+          source: 'openai',
+          providerCode: 'DEADLINE_EXCEEDED',
+          failureCategory: 'timeout',
+        });
+      }
+      throw new AiServiceError({
+        statusCode: 503,
+        userMessage: 'Could not reach OpenAI to verify this key.',
+        source: 'openai',
+        providerCode: 'NETWORK_ERROR',
+        sanitizedProviderMessage: sanitizeSecretText(
+          err instanceof Error ? err.message : 'OpenAI model list error',
+        ),
+        failureCategory: 'outage',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async testKey(apiKey: string): Promise<AiProviderTestOutput> {
+    try {
+      const models = await this.listModels(apiKey);
+      const verifiedCount = models.filter((m) => m.availability === 'verified').length;
+      return {
+        valid: true,
+        provider: 'openai',
+        status: 'connected',
+        message:
+          verifiedCount > 0
+            ? `Connected to OpenAI (${verifiedCount} models available).`
+            : 'Connected to OpenAI.',
+        availableModels: models,
+      };
+    } catch (err) {
+      const classified =
+        err instanceof AiServiceError
+          ? err
+          : classifyOpenAiError(500, String(err || ''), DEFAULT_OPENAI_TEXT_MODEL);
+      return {
+        valid: false,
+        provider: 'openai',
+        status: classified.keyStatusImpact ?? 'error',
+        message: classified.userMessage,
+        availableModels: getCatalogModels('openai'),
+      };
+    }
+  }
+}
+
+// =========================================================================
+// PROVIDER REGISTRY & AUTOMATIC FALLBACK ENGINE
+// =========================================================================
+
+const adapters: Record<ActiveAiProviderId, AiProviderAdapter> = {
+  gemini: new GeminiProviderAdapter(),
+  openai: new OpenAiProviderAdapter(),
+};
+
+export function getProviderAdapter(provider: ActiveAiProviderId): AiProviderAdapter {
+  return adapters[provider];
+}
+
+export interface FallbackAttemptOutcome {
+  candidate: AiRouteCandidate;
+  success: boolean;
+  usage?: AiUsageMetadata;
+  error?: AiServiceError;
+}
+
+/**
+ * Executes an AI call across an ordered list of configured provider/model candidates.
+ * - Tries candidates sequentially (capped to prevent infinite loops).
+ * - Automatically falls back ONLY on quota exhaustion, temporary rate limits, timeouts,
+ *   service outages, or unavailable models.
+ * - Fails immediately (no retry/fallback) on invalid API keys, auth failures, or bad requests.
+ */
+export async function executeWithFallback(params: {
+  candidates: AiRouteCandidate[];
+  mode: 'text' | 'audio';
+  textRequest?: AiGenerateTextRequest;
+  audioRequest?: AiTranscribeAudioRequest;
+  onAttemptComplete?: (outcome: FallbackAttemptOutcome) => Promise<void> | void;
+}): Promise<AiExecutionResult> {
+  const limited = params.candidates.slice(0, MAX_FALLBACK_CANDIDATES);
+  if (limited.length === 0) {
+    throw new AiServiceError({
+      statusCode: 503,
+      userMessage:
+        'No AI provider key is configured. Add a Gemini or OpenAI API key in Settings -> AI Providers.',
+      source: 'server',
+      providerCode: 'NO_AI_PROVIDER_CONFIGURED',
+      failureCategory: 'not_configured',
+    });
+  }
+
+  let lastError: AiServiceError | null = null;
+
+  for (let i = 0; i < limited.length; i++) {
+    const candidate = limited[i];
+    const adapter = getProviderAdapter(candidate.provider);
+
+    try {
+      const result =
+        params.mode === 'audio'
+          ? await adapter.transcribeAudio({
+              apiKey: candidate.apiKey,
+              model: candidate.model,
+              request: params.audioRequest!,
+            })
+          : await adapter.generateText({
+              apiKey: candidate.apiKey,
+              model: candidate.model,
+              request: params.textRequest!,
+            });
+
+      if (params.onAttemptComplete) {
+        try {
+          await params.onAttemptComplete({
+            candidate,
+            success: true,
+            usage: result.usage,
+          });
+        } catch {
+          // Usage tracking must never break a successful user AI response
+        }
+      }
+
+      return {
+        text: result.text,
+        provider: candidate.provider,
+        model: candidate.model,
+        usage: result.usage,
+        keyId: candidate.keyId,
+        fallbackUsed: i > 0,
+      };
+    } catch (err) {
+      const serviceErr =
+        err instanceof AiServiceError
+          ? err
+          : new AiServiceError({
+              statusCode: 500,
+              userMessage: 'AI provider failed to complete the request.',
+              source: candidate.provider,
+              model: candidate.model,
+              sanitizedProviderMessage: sanitizeSecretText(
+                err instanceof Error ? err.message : 'Unknown error',
+              ),
+              failureCategory: 'internal',
+            });
+
+      lastError = serviceErr;
+
+      if (params.onAttemptComplete) {
+        try {
+          await params.onAttemptComplete({
+            candidate,
+            success: false,
+            error: serviceErr,
+          });
+        } catch {
+          // Non-blocking error telemetry
+        }
+      }
+
+      const hasNext = i < limited.length - 1;
+      if (!hasNext || !serviceErr.isFallbackEligible) {
+        throw serviceErr;
+      }
+
+      console.warn('[Kova AI Fallback]', {
+        fromProvider: candidate.provider,
+        fromModel: candidate.model,
+        reason: serviceErr.failureCategory,
+        code: serviceErr.providerCode,
+        nextProvider: limited[i + 1].provider,
+        nextModel: limited[i + 1].model,
+      });
+    }
+  }
+
+  throw (
+    lastError ??
+    new AiServiceError({
+      statusCode: 500,
+      userMessage: 'All configured AI providers failed.',
+      source: 'server',
+      providerCode: 'ALL_PROVIDERS_FAILED',
+      failureCategory: 'internal',
+    })
   );
 }
 
-async function withRetry<T>(fn: () => Promise<T>, model: string, maxAttempts = 2): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await withTimeout(fn(), GEMINI_TIMEOUT_MS, model);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < maxAttempts && isRetryableError(err)) {
-        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
-        continue;
-      }
-      throw classifyProviderError(err, model);
-    }
-  }
-  throw classifyProviderError(lastErr, model);
+/**
+ * Legacy server-env Gemini runner (used during migration when a user has not configured own keys
+ * or when unit tests invoke server/ai.ts directly).
+ */
+export function getLegacyGeminiApiKey(): string | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
+  return apiKey;
 }
 
-class GeminiAiProvider implements AiProvider {
-  readonly name = 'gemini';
-  private client: GoogleGenAI | null = null;
-  private transcribeClient: GoogleGenAI | null = null;
-  private cachedKey: string | null = null;
-
-  private getApiKey(model: string): string {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-      throw new AiServiceError({
-        statusCode: 503,
-        userMessage:
-          'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in your server environment secrets.',
-        source: 'server',
-        providerCode: 'GEMINI_NOT_CONFIGURED',
-        model,
-        sanitizedProviderMessage: 'Missing GEMINI_API_KEY environment variable',
-      });
-    }
-    return apiKey;
-  }
-
-  private getClient(model: string): GoogleGenAI {
-    const apiKey = this.getApiKey(model);
-    if (!this.client || this.cachedKey !== apiKey) {
-      this.cachedKey = apiKey;
-      this.client = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
-      // @google/genai >= 3.0 defaults to v1; gemini-3.5-transcribe requires v1beta.
-      this.transcribeClient = new GoogleGenAI({
-        apiKey,
-        apiVersion: 'v1beta',
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
-    }
-    return this.client;
-  }
-
-  private getTranscribeClient(): GoogleGenAI {
-    this.getClient(GEMINI_TRANSCRIBE_MODEL);
-    return this.transcribeClient!;
-  }
-
-  async generateText(req: AiGenerateTextRequest): Promise<string> {
-    return withRetry(async () => {
-      const ai = this.getClient(GEMINI_TEXT_MODEL);
-      const response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
-        contents: req.contents,
-        config: {
-          systemInstruction: req.systemInstruction,
-          thinkingConfig: req.thinkingLevel
-            ? { thinkingLevel: req.thinkingLevel }
-            : { thinkingLevel: ThinkingLevel.LOW },
-          ...(req.jsonMode || req.responseSchema
-            ? {
-                responseMimeType: 'application/json',
-                ...(req.responseSchema ? { responseSchema: req.responseSchema } : {}),
-              }
-            : {}),
-        },
-      });
-      return (response.text ?? '').trim();
-    }, GEMINI_TEXT_MODEL);
-  }
-
-  async transcribeAudio(req: AiTranscribeAudioRequest): Promise<string> {
-    return withRetry(async () => {
-      const ai = this.getTranscribeClient();
-      const cleanMime = req.mimeType.split(';')[0].trim() || 'audio/webm';
-      const response = await ai.models.generateContent({
-        model: GEMINI_TRANSCRIBE_MODEL,
-        contents: {
-          parts: [
+export function createLegacyGeminiRunner(): AiExecutionRunner {
+  return {
+    async generateText(request: AiGenerateTextRequest): Promise<AiExecutionResult> {
+      const apiKey = getLegacyGeminiApiKey();
+      const candidates: AiRouteCandidate[] = apiKey
+        ? [
             {
-              inlineData: {
-                mimeType: cleanMime,
-                data: req.base64Audio,
-              },
+              provider: 'gemini',
+              model: DEFAULT_GEMINI_TEXT_MODEL,
+              apiKey,
+              keyId: null,
+              label: 'Server Gemini (Legacy)',
+              isLegacyEnv: true,
             },
-            { text: req.prompt },
-          ],
-        },
-      });
-      return (response.text ?? '').trim();
-    }, GEMINI_TRANSCRIBE_MODEL);
-  }
-}
-
-let activeProvider: AiProvider | null = null;
-
-export function getAiProvider(): AiProvider {
-  if (!activeProvider) {
-    activeProvider = new GeminiAiProvider();
-  }
-  return activeProvider;
+          ]
+        : [];
+      return executeWithFallback({ candidates, mode: 'text', textRequest: request });
+    },
+    async transcribeAudio(request: AiTranscribeAudioRequest): Promise<AiExecutionResult> {
+      const apiKey = getLegacyGeminiApiKey();
+      const candidates: AiRouteCandidate[] = apiKey
+        ? [
+            {
+              provider: 'gemini',
+              model: DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+              apiKey,
+              keyId: null,
+              label: 'Server Gemini Voice (Legacy)',
+              isLegacyEnv: true,
+            },
+          ]
+        : [];
+      return executeWithFallback({ candidates, mode: 'audio', audioRequest: request });
+    },
+  };
 }

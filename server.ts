@@ -4,7 +4,10 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createViteServer } from 'vite';
 import {
   handleAiChat,
+  handleAiConfig,
   handleAiInterpret,
+  handleAiKeys,
+  handleAiModels,
   handleAiRecommendations,
   handleAiRecommendationsRefine,
   handleAiTranscribe,
@@ -63,6 +66,9 @@ async function startServer() {
   app.all('/api/ai/recommendations', (req, res) => void handleAiRecommendations(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/recommendations/refine', (req, res) => void handleAiRecommendationsRefine(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/weekly-review', (req, res) => void handleAiWeeklyReview(req as unknown as ApiRequest, res as unknown as ApiResponse));
+  app.all('/api/ai/keys', (req, res) => void handleAiKeys(req as unknown as ApiRequest, res as unknown as ApiResponse));
+  app.all('/api/ai/config', (req, res) => void handleAiConfig(req as unknown as ApiRequest, res as unknown as ApiResponse));
+  app.all('/api/ai/models', (req, res) => void handleAiModels(req as unknown as ApiRequest, res as unknown as ApiResponse));
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {

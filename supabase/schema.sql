@@ -190,3 +190,167 @@ DROP POLICY IF EXISTS "Users manage own ai recommendations" ON public.ai_recomme
 CREATE POLICY "Users manage own ai recommendations" ON public.ai_recommendations
   FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
+-- 8. Persistent AI Chat Conversations
+CREATE TABLE IF NOT EXISTS public.ai_conversations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT 'New chat',
+  summary TEXT NOT NULL DEFAULT '',
+  summary_message_count INTEGER NOT NULL DEFAULT 0 CHECK (summary_message_count >= 0),
+  message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
+  last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_user_recent
+  ON public.ai_conversations(user_id, last_message_at DESC);
+
+-- 9. Persistent AI Chat Messages (lightweight text records with keyset pagination & dedup)
+CREATE TABLE IF NOT EXISTS public.ai_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id UUID NOT NULL REFERENCES public.ai_conversations(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  content TEXT NOT NULL,
+  client_message_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_messages_conv_created
+  ON public.ai_messages(conversation_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_user_conv
+  ON public.ai_messages(user_id, conversation_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_messages_dedup
+  ON public.ai_messages(conversation_id, client_message_id)
+  WHERE client_message_id IS NOT NULL;
+
+DROP TRIGGER IF EXISTS trg_ai_conversations_updated_at ON public.ai_conversations;
+CREATE TRIGGER trg_ai_conversations_updated_at BEFORE UPDATE ON public.ai_conversations
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+ALTER TABLE public.ai_conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_messages ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users manage own ai conversations" ON public.ai_conversations;
+CREATE POLICY "Users manage own ai conversations" ON public.ai_conversations
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users manage own ai messages" ON public.ai_messages;
+CREATE POLICY "Users manage own ai messages" ON public.ai_messages
+  FOR ALL
+  USING (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1
+      FROM public.ai_conversations c
+      WHERE c.id = conversation_id
+        AND c.user_id = auth.uid()
+    )
+  )
+  WITH CHECK (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1
+      FROM public.ai_conversations c
+      WHERE c.id = conversation_id
+        AND c.user_id = auth.uid()
+    )
+  );
+
+-- =========================================================================
+-- MULTI-PROVIDER AI & ENCRYPTED API KEY MANAGER
+-- =========================================================================
+
+-- 10. Encrypted User AI Provider Keys (AES-256-GCM; never plaintext)
+CREATE TABLE IF NOT EXISTS public.ai_provider_keys (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek')),
+  label TEXT NOT NULL,
+  masked_key TEXT NOT NULL,
+  encrypted_key TEXT NOT NULL,
+  iv TEXT NOT NULL,
+  auth_tag TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  status TEXT NOT NULL DEFAULT 'connected'
+    CHECK (status IN ('connected', 'invalid', 'quota_exceeded', 'rate_limited', 'error', 'disabled')),
+  last_tested_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_provider_keys_user_provider
+  ON public.ai_provider_keys(user_id, provider, created_at DESC);
+
+-- 11. Per-User AI Routing, Default Model & Fallback Chain Settings
+CREATE TABLE IF NOT EXISTS public.ai_provider_settings (
+  user_id UUID PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,
+  primary_provider TEXT NOT NULL DEFAULT 'gemini'
+    CHECK (primary_provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek')),
+  primary_key_id UUID REFERENCES public.ai_provider_keys(id) ON DELETE SET NULL,
+  primary_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  fallback_chain JSONB NOT NULL DEFAULT '[]'::jsonb,
+  voice_provider TEXT NOT NULL DEFAULT 'gemini'
+    CHECK (voice_provider IN ('gemini', 'openai')),
+  voice_key_id UUID REFERENCES public.ai_provider_keys(id) ON DELETE SET NULL,
+  voice_model TEXT NOT NULL DEFAULT 'gemini-3.5-transcribe',
+  allow_legacy_fallback BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 12. Per-User AI Provider Usage & Cost Aggregates
+CREATE TABLE IF NOT EXISTS public.ai_usage_stats (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek')),
+  model TEXT NOT NULL,
+  request_count INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0),
+  success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
+  error_count INTEGER NOT NULL DEFAULT 0 CHECK (error_count >= 0),
+  input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+  output_tokens BIGINT NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+  token_reported_requests INTEGER NOT NULL DEFAULT 0 CHECK (token_reported_requests >= 0),
+  estimated_cost_usd NUMERIC(12, 6),
+  last_success_at TIMESTAMPTZ,
+  last_error TEXT,
+  last_error_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, provider, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_usage_stats_user_recent
+  ON public.ai_usage_stats(user_id, updated_at DESC);
+
+DROP TRIGGER IF EXISTS trg_ai_provider_keys_updated_at ON public.ai_provider_keys;
+CREATE TRIGGER trg_ai_provider_keys_updated_at BEFORE UPDATE ON public.ai_provider_keys
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_ai_provider_settings_updated_at ON public.ai_provider_settings;
+CREATE TRIGGER trg_ai_provider_settings_updated_at BEFORE UPDATE ON public.ai_provider_settings
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_ai_usage_stats_updated_at ON public.ai_usage_stats;
+CREATE TRIGGER trg_ai_usage_stats_updated_at BEFORE UPDATE ON public.ai_usage_stats
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+ALTER TABLE public.ai_provider_keys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_provider_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_usage_stats ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users manage own ai provider keys" ON public.ai_provider_keys;
+CREATE POLICY "Users manage own ai provider keys" ON public.ai_provider_keys
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users manage own ai provider settings" ON public.ai_provider_settings;
+CREATE POLICY "Users manage own ai provider settings" ON public.ai_provider_settings
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users manage own ai usage stats" ON public.ai_usage_stats;
+CREATE POLICY "Users manage own ai usage stats" ON public.ai_usage_stats
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+

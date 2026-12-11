@@ -22,6 +22,7 @@ import { useNotifications } from '../hooks/useNotifications.ts';
 import { useTheme, type ThemePreference } from '../hooks/useTheme.ts';
 import { COMMON_TIMEZONES } from '../lib/helpers.ts';
 import type { Profile, VoiceCaptureMode, VoiceLanguage } from '../shared/types.ts';
+import { AiProviderSettingsSection } from './AiProviderSettingsSection.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface SettingsViewProps {
@@ -368,7 +369,10 @@ export function SettingsView({
         </p>
       </section>
 
-      {/* 3. Voice Assistant Preferences */}
+      {/* 3. Multi-Provider AI & Secure API Key Manager */}
+      <AiProviderSettingsSection onNotify={onNotify} />
+
+      {/* 4. Voice Assistant Preferences */}
       <section className="rounded-2xl bg-surface border border-edge p-5 space-y-4">
         <div className="flex items-center gap-2.5 text-sm font-semibold text-ink">
           <Mic className="w-4 h-4 text-accent-soft" />
@@ -580,6 +584,10 @@ export function SettingsView({
           </div>
         </button>
       </section>
+
+      <footer className="pt-2 pb-1 text-center">
+        <p className="text-xs text-ink-muted">Crafted with ❤️ by Nitesh</p>
+      </footer>
     </div>
   );
 }

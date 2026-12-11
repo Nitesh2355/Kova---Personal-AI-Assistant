@@ -18,9 +18,30 @@ import {
   AiServiceError,
   GEMINI_TEXT_MODEL,
   GEMINI_TRANSCRIBE_MODEL,
+  getProviderAdapter,
   type AiErrorSource,
 } from './aiProvider.ts';
+import { EncryptionConfigError, sanitizeSecretText } from './crypto.ts';
+import {
+  createEncryptedKey,
+  createUserAiRunner,
+  decryptOwnedKeyForServerUse,
+  deleteEncryptedKey,
+  getManagerState,
+  saveUserProviderSettings,
+  updateEncryptedKey,
+} from './keyStore.ts';
+import {
+  ACTIVE_PROVIDERS,
+  getCatalogModels,
+  getDefaultAudioModelForProvider,
+  getDefaultTextModelForProvider,
+  validateModelCapability,
+} from './modelCatalog.ts';
 import type {
+  ActiveAiProviderId,
+  AiFallbackEntry,
+  AiKeyStatus,
   AiRecommendation,
   ItemStatus,
   ItemType,
@@ -143,6 +164,36 @@ function getServerSupabaseClient(): { client: SupabaseClient; host: string } {
     });
   }
   return { client: cachedServerSupabase, host: cachedSupabaseHost };
+}
+
+/**
+ * Creates a per-request Supabase client scoped to the verified user's JWT.
+ * PostgreSQL RLS (auth.uid() = user_id) enforces strict per-user isolation on every query
+ * without needing or exposing any Supabase service-role key.
+ */
+function createUserSupabaseClient(accessToken: string): SupabaseClient {
+  const url = firstNonEmptyEnv(
+    process.env.VITE_SUPABASE_URL,
+    process.env.VITE_SUPABASE_PROJECT_URL,
+    process.env.SUPABASE_URL,
+  );
+  const key = firstNonEmptyEnv(
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY,
+    process.env.VITE_SUPABASE_ANON_KEY,
+    process.env.SUPABASE_PUBLISHABLE_KEY,
+    process.env.SUPABASE_ANON_KEY,
+  );
+  if (!url || !key) {
+    throw new Error('Supabase URL or public key is not configured on the server.');
+  }
+  return createClient(url, key, {
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 }
 
 function sendJson(res: ApiResponse, statusCode: number, payload: unknown): void {
@@ -331,7 +382,7 @@ function sendApiError(
     source: params.source,
     model: params.model ?? null,
     code: params.code,
-    message: params.logMessage || params.userMessage,
+    message: sanitizeSecretText(params.logMessage || params.userMessage),
     ...(params.extra ?? {}),
   };
 
@@ -342,7 +393,7 @@ function sendApiError(
   }
 
   sendJson(res, params.statusCode, {
-    error: params.userMessage,
+    error: sanitizeSecretText(params.userMessage),
     code: params.code,
     source: params.source,
     requestId: params.requestId,
@@ -352,6 +403,8 @@ function sendApiError(
 
 interface GuardedContext {
   userId: string;
+  supabase: SupabaseClient;
+  method: string;
   body: Record<string, unknown>;
   requestId: string;
   endpoint: string;
@@ -364,20 +417,22 @@ async function authenticateAndGuard(
   maxBodyBytes: number,
   endpoint: string,
   model: string,
+  allowedMethods: string[] = ['POST'],
 ): Promise<GuardedContext | null> {
   applySecurityHeaders(res, true);
   const requestId = resolveRequestId(req);
   res.setHeader('X-Request-Id', requestId);
 
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+  const method = (req.method || 'GET').toUpperCase();
+  if (!allowedMethods.includes(method)) {
+    res.setHeader('Allow', allowedMethods.join(', '));
     sendApiError(res, {
       requestId,
       endpoint,
       statusCode: 405,
       source: 'request_validation',
       code: 'METHOD_NOT_ALLOWED',
-      userMessage: 'Method not allowed. Use POST.',
+      userMessage: `Method not allowed. Use ${allowedMethods.join(', ')}.`,
       model,
     });
     return null;
@@ -518,9 +573,15 @@ async function authenticateAndGuard(
     return null;
   }
 
+  const userSupabase = createUserSupabaseClient(token);
+
+  if (method === 'GET' || method === 'HEAD') {
+    return { userId, supabase: userSupabase, method, body: {}, requestId, endpoint, model };
+  }
+
   try {
     const body = await readJsonBody(req, maxBodyBytes);
-    return { userId, body, requestId, endpoint, model };
+    return { userId, supabase: userSupabase, method, body, requestId, endpoint, model };
   } catch (err) {
     if (err instanceof BodyReadError) {
       sendApiError(res, {
@@ -709,16 +770,31 @@ function sanitizeProductivity(raw: unknown): PromptProductivitySummary | undefin
   };
 }
 
-function sanitizeChatHistory(raw: unknown): ChatTurnInput[] {
+function sanitizeChatHistory(raw: unknown, limit = 15): ChatTurnInput[] {
   if (!Array.isArray(raw)) return [];
   const out: ChatTurnInput[] = [];
-  for (const entry of raw.slice(-10)) {
+  for (const entry of raw.slice(-limit)) {
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
     if ((obj.role !== 'user' && obj.role !== 'assistant') || typeof obj.content !== 'string') {
       continue;
     }
     const content = obj.content.trim().slice(0, 1500);
+    if (content) out.push({ role: obj.role, content });
+  }
+  return out;
+}
+
+function sanitizeOlderMessages(raw: unknown): ChatTurnInput[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatTurnInput[] = [];
+  for (const entry of raw.slice(0, 12)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if ((obj.role !== 'user' && obj.role !== 'assistant') || typeof obj.content !== 'string') {
+      continue;
+    }
+    const content = obj.content.trim().slice(0, 1000);
     if (content) out.push({ role: obj.role, content });
   }
   return out;
@@ -833,7 +909,8 @@ export async function handleAiTranscribe(req: ApiRequest, res: ApiResponse): Pro
     const safeMime = VALID_AUDIO_MIMES.has(rawMime) ? rawMime : 'audio/webm';
     const lang = sanitizeVoiceLanguage(voiceLanguage);
 
-    const transcript = await transcribeMultilingualAudio(audioBase64, safeMime, lang);
+    const runner = createUserAiRunner(ctx.supabase, ctx.userId);
+    const transcript = await transcribeMultilingualAudio(audioBase64, safeMime, lang, runner);
     sendJson(res, 200, { transcript });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Unable to transcribe audio right now. Please try again.');
@@ -865,14 +942,18 @@ export async function handleAiInterpret(req: ApiRequest, res: ApiResponse): Prom
       return;
     }
 
-    const interpretation = await interpretNaturalCommand({
-      transcript: transcript.trim().slice(0, 1000),
-      categories: sanitizeCategories(categories),
-      recentItems: sanitizeItems(recentItems, 35),
-      timezone: sanitizeTimezone(timezone),
-      voiceLanguage: sanitizeVoiceLanguage(voiceLanguage),
-      clientNowIso: sanitizeIso(clientNowIso),
-    });
+    const runner = createUserAiRunner(ctx.supabase, ctx.userId);
+    const interpretation = await interpretNaturalCommand(
+      {
+        transcript: transcript.trim().slice(0, 1000),
+        categories: sanitizeCategories(categories),
+        recentItems: sanitizeItems(recentItems, 35),
+        timezone: sanitizeTimezone(timezone),
+        voiceLanguage: sanitizeVoiceLanguage(voiceLanguage),
+        clientNowIso: sanitizeIso(clientNowIso),
+      },
+      runner,
+    );
 
     sendJson(res, 200, { interpretation });
   } catch (err: unknown) {
@@ -910,23 +991,32 @@ export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<v
       return;
     }
 
-    const result = await chatWithKovaAssistant({
-      message: body.message.trim().slice(0, 1500),
-      history: sanitizeChatHistory(body.history),
-      displayName:
-        typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
-      timezone: sanitizeTimezone(body.timezone),
-      voiceLanguage: sanitizeVoiceLanguage(body.voiceLanguage),
-      categories: sanitizeCategories(body.categories),
-      items: sanitizeItems(body.items, 120),
-      habits: sanitizeHabits(body.habits),
-      productivity: sanitizeProductivity(body.productivity),
-      weeklyReviewContext:
-        typeof body.weeklyReviewContext === 'string'
-          ? body.weeklyReviewContext.trim().slice(0, 1500)
-          : undefined,
-      clientNowIso: sanitizeIso(body.clientNowIso),
-    });
+    const runner = createUserAiRunner(ctx.supabase, ctx.userId);
+    const result = await chatWithKovaAssistant(
+      {
+        message: body.message.trim().slice(0, 1500),
+        history: sanitizeChatHistory(body.history, 15),
+        conversationSummary:
+          typeof body.conversationSummary === 'string'
+            ? body.conversationSummary.trim().slice(0, 1200)
+            : undefined,
+        olderMessagesToSummarize: sanitizeOlderMessages(body.olderMessagesToSummarize),
+        displayName:
+          typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
+        timezone: sanitizeTimezone(body.timezone),
+        voiceLanguage: sanitizeVoiceLanguage(body.voiceLanguage),
+        categories: sanitizeCategories(body.categories),
+        items: sanitizeItems(body.items, 120),
+        habits: sanitizeHabits(body.habits),
+        productivity: sanitizeProductivity(body.productivity),
+        weeklyReviewContext:
+          typeof body.weeklyReviewContext === 'string'
+            ? body.weeklyReviewContext.trim().slice(0, 1500)
+            : undefined,
+        clientNowIso: sanitizeIso(body.clientNowIso),
+      },
+      runner,
+    );
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
@@ -953,17 +1043,21 @@ export async function handleAiRecommendations(req: ApiRequest, res: ApiResponse)
           .slice(0, 25)
       : [];
 
-    const result = await generateProactiveRecommendations({
-      displayName:
-        typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
-      timezone: sanitizeTimezone(body.timezone),
-      categories: sanitizeCategories(body.categories),
-      items: sanitizeItems(body.items, 120),
-      habits: sanitizeHabits(body.habits),
-      productivity: sanitizeProductivity(body.productivity),
-      dismissedTitles,
-      clientNowIso: sanitizeIso(body.clientNowIso),
-    });
+    const runner = createUserAiRunner(ctx.supabase, ctx.userId);
+    const result = await generateProactiveRecommendations(
+      {
+        displayName:
+          typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
+        timezone: sanitizeTimezone(body.timezone),
+        categories: sanitizeCategories(body.categories),
+        items: sanitizeItems(body.items, 120),
+        habits: sanitizeHabits(body.habits),
+        productivity: sanitizeProductivity(body.productivity),
+        dismissedTitles,
+        clientNowIso: sanitizeIso(body.clientNowIso),
+      },
+      runner,
+    );
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
@@ -1055,14 +1149,18 @@ export async function handleAiRecommendationsRefine(
       return;
     }
 
-    const result = await refineRecommendationWithAi({
-      recommendation: safeRec,
-      instruction: body.instruction.trim().slice(0, 600),
-      timezone: sanitizeTimezone(body.timezone),
-      categories: sanitizeCategories(body.categories),
-      items: sanitizeItems(body.items, 120),
-      clientNowIso: sanitizeIso(body.clientNowIso),
-    });
+    const runner = createUserAiRunner(ctx.supabase, ctx.userId);
+    const result = await refineRecommendationWithAi(
+      {
+        recommendation: safeRec,
+        instruction: body.instruction.trim().slice(0, 600),
+        timezone: sanitizeTimezone(body.timezone),
+        categories: sanitizeCategories(body.categories),
+        items: sanitizeItems(body.items, 120),
+        clientNowIso: sanitizeIso(body.clientNowIso),
+      },
+      runner,
+    );
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
@@ -1082,19 +1180,486 @@ export async function handleAiWeeklyReview(req: ApiRequest, res: ApiResponse): P
 
   try {
     const body = ctx.body;
-    const result = await generateWeeklyReview({
-      displayName:
-        typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
-      timezone: sanitizeTimezone(body.timezone),
-      categories: sanitizeCategories(body.categories),
-      items: sanitizeItems(body.items, 120),
-      habits: sanitizeHabits(body.habits),
-      productivity: sanitizeProductivity(body.productivity),
-      clientNowIso: sanitizeIso(body.clientNowIso),
-    });
+    const runner = createUserAiRunner(ctx.supabase, ctx.userId);
+    const result = await generateWeeklyReview(
+      {
+        displayName:
+          typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
+        timezone: sanitizeTimezone(body.timezone),
+        categories: sanitizeCategories(body.categories),
+        items: sanitizeItems(body.items, 120),
+        habits: sanitizeHabits(body.habits),
+        productivity: sanitizeProductivity(body.productivity),
+        clientNowIso: sanitizeIso(body.clientNowIso),
+      },
+      runner,
+    );
 
     sendJson(res, 200, result);
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Could not generate your weekly review right now.');
+  }
+}
+
+// =========================================================================
+// SECURE API KEY MANAGER, PROVIDER CONFIG & MODEL DISCOVERY ENDPOINTS
+// =========================================================================
+
+const MAX_KEY_BODY_BYTES = 32 * 1024;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseActiveProvider(raw: unknown): ActiveAiProviderId | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase();
+  return ACTIVE_PROVIDERS.has(clean as ActiveAiProviderId) ? (clean as ActiveAiProviderId) : null;
+}
+
+function validateRawApiKey(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 12 || trimmed.length > 300 || /\s/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function getQueryParam(req: ApiRequest, name: string): string | null {
+  const url = req.url || '';
+  const qIdx = url.indexOf('?');
+  if (qIdx === -1) return null;
+  try {
+    const params = new URLSearchParams(url.slice(qIdx + 1));
+    const val = params.get(name);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<void> {
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_KEY_BODY_BYTES,
+    '/api/ai/keys',
+    'key-manager',
+    ['GET', 'POST', 'PATCH', 'DELETE'],
+  );
+  if (!ctx) return;
+
+  try {
+    if (ctx.method === 'GET') {
+      const state = await getManagerState(ctx.supabase, ctx.userId);
+      sendJson(res, 200, state);
+      return;
+    }
+
+    if (ctx.method === 'POST') {
+      const action = typeof ctx.body.action === 'string' ? ctx.body.action : 'create';
+
+      // 1. Test a candidate API key BEFORE saving (never persisted, never logged)
+      if (action === 'test') {
+        const provider = parseActiveProvider(ctx.body.provider);
+        const apiKey = validateRawApiKey(ctx.body.apiKey);
+        if (!provider) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_PROVIDER',
+            userMessage: 'Select a supported provider (Gemini or OpenAI).',
+          });
+          return;
+        }
+        if (!apiKey) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_API_KEY_FORMAT',
+            userMessage: 'Enter a valid API key without spaces.',
+          });
+          return;
+        }
+        const test = await getProviderAdapter(provider).testKey(apiKey);
+        sendJson(res, 200, { test });
+        return;
+      }
+
+      // 2. Re-test an existing saved key owned by the user
+      if (action === 'test_saved') {
+        const keyId = typeof ctx.body.keyId === 'string' ? ctx.body.keyId.trim() : '';
+        if (!UUID_PATTERN.test(keyId)) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_KEY_ID',
+            userMessage: 'Invalid key identifier.',
+          });
+          return;
+        }
+        const owned = await decryptOwnedKeyForServerUse(ctx.supabase, ctx.userId, keyId);
+        const test = await getProviderAdapter(owned.provider).testKey(owned.apiKey);
+        const nowIso = new Date().toISOString();
+        const updatedKey = await updateEncryptedKey(ctx.supabase, ctx.userId, keyId, {
+          status: test.status,
+          lastTestedAt: nowIso,
+          lastError: test.valid ? null : test.message,
+        });
+        sendJson(res, 200, { test, key: updatedKey });
+        return;
+      }
+
+      // 3. Encrypt and save a new API key
+      const provider = parseActiveProvider(ctx.body.provider);
+      const apiKey = validateRawApiKey(ctx.body.apiKey);
+      const label =
+        typeof ctx.body.label === 'string' && ctx.body.label.trim()
+          ? ctx.body.label.trim().slice(0, 64)
+          : '';
+
+      if (!provider) {
+        sendApiError(res, {
+          requestId: ctx.requestId,
+          endpoint: ctx.endpoint,
+          statusCode: 400,
+          source: 'request_validation',
+          code: 'INVALID_PROVIDER',
+          userMessage: 'Select a supported provider (Gemini or OpenAI).',
+        });
+        return;
+      }
+      if (!label) {
+        sendApiError(res, {
+          requestId: ctx.requestId,
+          endpoint: ctx.endpoint,
+          statusCode: 400,
+          source: 'request_validation',
+          code: 'MISSING_LABEL',
+          userMessage: 'Give this API key a custom name (for example, "Personal Gemini").',
+        });
+        return;
+      }
+      if (!apiKey) {
+        sendApiError(res, {
+          requestId: ctx.requestId,
+          endpoint: ctx.endpoint,
+          statusCode: 400,
+          source: 'request_validation',
+          code: 'INVALID_API_KEY_FORMAT',
+          userMessage: 'Enter a valid API key without spaces.',
+        });
+        return;
+      }
+
+      let status: AiKeyStatus = 'connected';
+      let lastTestedAt: string | null = null;
+      let lastError: string | null = null;
+
+      if (ctx.body.verifyBeforeSave !== false) {
+        const test = await getProviderAdapter(provider).testKey(apiKey);
+        lastTestedAt = new Date().toISOString();
+        status = test.status;
+        lastError = test.valid ? null : test.message;
+        if (!test.valid && ctx.body.allowUnverified !== true) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: provider,
+            code: 'KEY_VALIDATION_FAILED',
+            userMessage: test.message,
+          });
+          return;
+        }
+      }
+
+      const saved = await createEncryptedKey(ctx.supabase, ctx.userId, {
+        provider,
+        label,
+        apiKey,
+        status,
+        lastTestedAt,
+        lastError,
+      });
+      sendJson(res, 201, { key: saved });
+      return;
+    }
+
+    if (ctx.method === 'PATCH') {
+      const keyId = typeof ctx.body.keyId === 'string' ? ctx.body.keyId.trim() : '';
+      if (!UUID_PATTERN.test(keyId)) {
+        sendApiError(res, {
+          requestId: ctx.requestId,
+          endpoint: ctx.endpoint,
+          statusCode: 400,
+          source: 'request_validation',
+          code: 'INVALID_KEY_ID',
+          userMessage: 'Invalid key identifier.',
+        });
+        return;
+      }
+
+      const patch: {
+        label?: string;
+        apiKey?: string;
+        enabled?: boolean;
+        status?: AiKeyStatus;
+        lastTestedAt?: string | null;
+        lastError?: string | null;
+      } = {};
+
+      if (ctx.body.label !== undefined) {
+        if (typeof ctx.body.label !== 'string' || !ctx.body.label.trim()) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_LABEL',
+            userMessage: 'Key name cannot be empty.',
+          });
+          return;
+        }
+        patch.label = ctx.body.label.trim().slice(0, 64);
+      }
+
+      if (typeof ctx.body.enabled === 'boolean') {
+        patch.enabled = ctx.body.enabled;
+      }
+
+      if (ctx.body.apiKey !== undefined) {
+        const rotatedKey = validateRawApiKey(ctx.body.apiKey);
+        if (!rotatedKey) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_API_KEY_FORMAT',
+            userMessage: 'Enter a valid API key without spaces.',
+          });
+          return;
+        }
+        patch.apiKey = rotatedKey;
+
+        // Always validate rotated key against the stored key's real provider
+        const { data: storedRow } = await ctx.supabase
+          .from('ai_provider_keys')
+          .select('provider')
+          .eq('id', keyId)
+          .eq('user_id', ctx.userId)
+          .maybeSingle();
+        const storedProvider = parseActiveProvider(
+          (storedRow as { provider?: string } | null)?.provider,
+        );
+
+        if (storedProvider && ctx.body.verifyBeforeSave !== false) {
+          const test = await getProviderAdapter(storedProvider).testKey(rotatedKey);
+          patch.lastTestedAt = new Date().toISOString();
+          patch.status = test.status;
+          patch.lastError = test.valid ? null : test.message;
+          if (!test.valid) {
+            sendApiError(res, {
+              requestId: ctx.requestId,
+              endpoint: ctx.endpoint,
+              statusCode: 400,
+              source: storedProvider,
+              code: 'KEY_VALIDATION_FAILED',
+              userMessage: test.message,
+            });
+            return;
+          }
+        }
+      }
+
+      const updated = await updateEncryptedKey(ctx.supabase, ctx.userId, keyId, patch);
+      sendJson(res, 200, { key: updated });
+      return;
+    }
+
+    if (ctx.method === 'DELETE') {
+      const keyId =
+        (typeof ctx.body.keyId === 'string' ? ctx.body.keyId.trim() : '') ||
+        getQueryParam(req, 'id') ||
+        '';
+      if (!UUID_PATTERN.test(keyId)) {
+        sendApiError(res, {
+          requestId: ctx.requestId,
+          endpoint: ctx.endpoint,
+          statusCode: 400,
+          source: 'request_validation',
+          code: 'INVALID_KEY_ID',
+          userMessage: 'Invalid key identifier.',
+        });
+        return;
+      }
+      await deleteEncryptedKey(ctx.supabase, ctx.userId, keyId);
+      sendJson(res, 200, { ok: true, id: keyId });
+    }
+  } catch (err: unknown) {
+    if (err instanceof EncryptionConfigError) {
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 503,
+        source: 'server',
+        code: err.code,
+        userMessage: err.message,
+      });
+      return;
+    }
+    respondAiError(res, ctx, err, 'Could not complete API key request.');
+  }
+}
+
+export async function handleAiConfig(req: ApiRequest, res: ApiResponse): Promise<void> {
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_KEY_BODY_BYTES,
+    '/api/ai/config',
+    'provider-config',
+    ['GET', 'PUT'],
+  );
+  if (!ctx) return;
+
+  try {
+    if (ctx.method === 'GET') {
+      const state = await getManagerState(ctx.supabase, ctx.userId);
+      sendJson(res, 200, state);
+      return;
+    }
+
+    const primaryProvider = parseActiveProvider(ctx.body.primaryProvider);
+    const voiceProvider = parseActiveProvider(ctx.body.voiceProvider) ?? 'gemini';
+    if (!primaryProvider) {
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'INVALID_PROVIDER',
+        userMessage: 'Select a valid primary AI provider (Gemini or OpenAI).',
+      });
+      return;
+    }
+
+    const primaryModel =
+      typeof ctx.body.primaryModel === 'string' && ctx.body.primaryModel.trim()
+        ? ctx.body.primaryModel.trim().slice(0, 100)
+        : getDefaultTextModelForProvider(primaryProvider);
+
+    const voiceModel =
+      typeof ctx.body.voiceModel === 'string' && ctx.body.voiceModel.trim()
+        ? ctx.body.voiceModel.trim().slice(0, 100)
+        : getDefaultAudioModelForProvider(voiceProvider);
+
+    const primaryCap = validateModelCapability(primaryProvider, primaryModel, 'chat');
+    if (!primaryCap.valid) {
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'UNSUPPORTED_MODEL_CAPABILITY',
+        userMessage: primaryCap.reason || 'Selected primary model does not support chat.',
+      });
+      return;
+    }
+
+    const voiceCap = validateModelCapability(voiceProvider, voiceModel, 'audio');
+    if (!voiceCap.valid) {
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: 400,
+        source: 'request_validation',
+        code: 'UNSUPPORTED_VOICE_MODEL',
+        userMessage: voiceCap.reason || 'Selected voice model does not support audio transcription.',
+      });
+      return;
+    }
+
+    const primaryKeyId =
+      typeof ctx.body.primaryKeyId === 'string' && UUID_PATTERN.test(ctx.body.primaryKeyId.trim())
+        ? ctx.body.primaryKeyId.trim()
+        : null;
+
+    const voiceKeyId =
+      typeof ctx.body.voiceKeyId === 'string' && UUID_PATTERN.test(ctx.body.voiceKeyId.trim())
+        ? ctx.body.voiceKeyId.trim()
+        : null;
+
+    const fallbackChain: AiFallbackEntry[] = Array.isArray(ctx.body.fallbackChain)
+      ? (ctx.body.fallbackChain as AiFallbackEntry[])
+      : [];
+
+    const saved = await saveUserProviderSettings(ctx.supabase, ctx.userId, {
+      primaryProvider,
+      primaryKeyId,
+      primaryModel,
+      fallbackChain,
+      voiceProvider,
+      voiceKeyId,
+      voiceModel,
+      allowLegacyFallback: ctx.body.allowLegacyFallback !== false,
+    });
+
+    sendJson(res, 200, { settings: saved });
+  } catch (err: unknown) {
+    respondAiError(res, ctx, err, 'Could not update AI provider settings.');
+  }
+}
+
+export async function handleAiModels(req: ApiRequest, res: ApiResponse): Promise<void> {
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_KEY_BODY_BYTES,
+    '/api/ai/models',
+    'model-catalog',
+    ['GET', 'POST'],
+  );
+  if (!ctx) return;
+
+  try {
+    const providerRaw =
+      ctx.method === 'GET' ? getQueryParam(req, 'provider') : ctx.body.provider;
+    const provider = parseActiveProvider(providerRaw) ?? 'gemini';
+    const keyIdRaw = ctx.method === 'GET' ? getQueryParam(req, 'keyId') : ctx.body.keyId;
+    const keyId = typeof keyIdRaw === 'string' && UUID_PATTERN.test(keyIdRaw.trim()) ? keyIdRaw.trim() : null;
+
+    let apiKeyForLiveFetch: string | null = null;
+    if (keyId) {
+      const owned = await decryptOwnedKeyForServerUse(ctx.supabase, ctx.userId, keyId);
+      if (owned.provider === provider) {
+        apiKeyForLiveFetch = owned.apiKey;
+      }
+    } else if (ctx.method === 'POST' && ctx.body.apiKey) {
+      apiKeyForLiveFetch = validateRawApiKey(ctx.body.apiKey);
+    }
+
+    if (apiKeyForLiveFetch) {
+      try {
+        const liveModels = await getProviderAdapter(provider).listModels(apiKeyForLiveFetch);
+        sendJson(res, 200, { provider, models: liveModels, source: 'live' });
+        return;
+      } catch {
+        // Fall back cleanly to the maintained catalog if live discovery fails
+      }
+    }
+
+    sendJson(res, 200, {
+      provider,
+      models: getCatalogModels(provider),
+      source: 'catalog',
+    });
+  } catch (err: unknown) {
+    respondAiError(res, ctx, err, 'Could not load AI models.');
   }
 }
