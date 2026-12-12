@@ -28,6 +28,7 @@ import {
   decryptOwnedKeyForServerUse,
   deleteEncryptedKey,
   getManagerState,
+  recordManualKeyTestResult,
   saveUserProviderSettings,
   updateEncryptedKey,
 } from './keyStore.ts';
@@ -911,7 +912,8 @@ export async function handleAiTranscribe(req: ApiRequest, res: ApiResponse): Pro
 
     const runner = createUserAiRunner(ctx.supabase, ctx.userId);
     const transcript = await transcribeMultilingualAudio(audioBase64, safeMime, lang, runner);
-    sendJson(res, 200, { transcript });
+    const meta = runner.getLastExecution?.();
+    sendJson(res, 200, { transcript, ...(meta ? meta : {}) });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Unable to transcribe audio right now. Please try again.');
   }
@@ -955,7 +957,8 @@ export async function handleAiInterpret(req: ApiRequest, res: ApiResponse): Prom
       runner,
     );
 
-    sendJson(res, 200, { interpretation });
+    const meta = runner.getLastExecution?.();
+    sendJson(res, 200, { interpretation, ...(meta ? meta : {}) });
   } catch (err: unknown) {
     respondAiError(
       res,
@@ -1018,7 +1021,8 @@ export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<v
       runner,
     );
 
-    sendJson(res, 200, result);
+    const meta = runner.getLastExecution?.();
+    sendJson(res, 200, { ...result, ...(meta ? meta : {}) });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Kova AI could not reply right now. Please try again.');
   }
@@ -1059,7 +1063,8 @@ export async function handleAiRecommendations(req: ApiRequest, res: ApiResponse)
       runner,
     );
 
-    sendJson(res, 200, result);
+    const meta = runner.getLastExecution?.();
+    sendJson(res, 200, { ...result, ...(meta ? meta : {}) });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Could not analyze recommendations right now. Please try again.');
   }
@@ -1162,7 +1167,8 @@ export async function handleAiRecommendationsRefine(
       runner,
     );
 
-    sendJson(res, 200, result);
+    const meta = runner.getLastExecution?.();
+    sendJson(res, 200, { ...result, ...(meta ? meta : {}) });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Could not refine this recommendation right now.');
   }
@@ -1195,7 +1201,8 @@ export async function handleAiWeeklyReview(req: ApiRequest, res: ApiResponse): P
       runner,
     );
 
-    sendJson(res, 200, result);
+    const meta = runner.getLastExecution?.();
+    sendJson(res, 200, { ...result, ...(meta ? meta : {}) });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Could not generate your weekly review right now.');
   }
@@ -1304,12 +1311,7 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         }
         const owned = await decryptOwnedKeyForServerUse(ctx.supabase, ctx.userId, keyId);
         const test = await getProviderAdapter(owned.provider).testKey(owned.apiKey);
-        const nowIso = new Date().toISOString();
-        const updatedKey = await updateEncryptedKey(ctx.supabase, ctx.userId, keyId, {
-          status: test.status,
-          lastTestedAt: nowIso,
-          lastError: test.valid ? null : test.message,
-        });
+        const updatedKey = await recordManualKeyTestResult(ctx.supabase, ctx.userId, keyId, test);
         sendJson(res, 200, { test, key: updatedKey });
         return;
       }
@@ -1358,11 +1360,15 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
 
       let status: AiKeyStatus = 'connected';
       let lastTestedAt: string | null = null;
+      let lastTestValid: boolean | null = null;
+      let lastTestMessage: string | null = null;
       let lastError: string | null = null;
 
       if (ctx.body.verifyBeforeSave !== false) {
         const test = await getProviderAdapter(provider).testKey(apiKey);
-        lastTestedAt = new Date().toISOString();
+        lastTestedAt = test.testedAt || new Date().toISOString();
+        lastTestValid = test.valid;
+        lastTestMessage = test.message;
         status = test.status;
         lastError = test.valid ? null : test.message;
         if (!test.valid && ctx.body.allowUnverified !== true) {
@@ -1384,6 +1390,8 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         apiKey,
         status,
         lastTestedAt,
+        lastTestValid,
+        lastTestMessage,
         lastError,
       });
       sendJson(res, 201, { key: saved });
@@ -1410,7 +1418,11 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         enabled?: boolean;
         status?: AiKeyStatus;
         lastTestedAt?: string | null;
+        lastTestValid?: boolean | null;
+        lastTestMessage?: string | null;
         lastError?: string | null;
+        lastErrorAt?: string | null;
+        cooldownUntil?: string | null;
       } = {};
 
       if (ctx.body.label !== undefined) {
@@ -1460,9 +1472,13 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
 
         if (storedProvider && ctx.body.verifyBeforeSave !== false) {
           const test = await getProviderAdapter(storedProvider).testKey(rotatedKey);
-          patch.lastTestedAt = new Date().toISOString();
+          patch.lastTestedAt = test.testedAt || new Date().toISOString();
+          patch.lastTestValid = test.valid;
+          patch.lastTestMessage = test.message;
           patch.status = test.status;
           patch.lastError = test.valid ? null : test.message;
+          patch.lastErrorAt = test.valid ? null : patch.lastTestedAt;
+          patch.cooldownUntil = null;
           if (!test.valid) {
             sendApiError(res, {
               requestId: ctx.requestId,

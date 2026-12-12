@@ -55,16 +55,6 @@ export const SUPPORTED_MODEL_CATALOG: Record<ActiveAiProviderId, AiModelInfo[]> 
       pricingPer1M: { input: 1.25, output: 10.0 },
     },
     {
-      id: 'gemini-2.0-flash',
-      provider: 'gemini',
-      displayName: 'Gemini 2.0 Flash',
-      supportsChat: true,
-      supportsJson: true,
-      supportsAudio: true,
-      availability: 'supported',
-      pricingPer1M: { input: 0.1, output: 0.4 },
-    },
-    {
       id: 'gemini-3.5-transcribe',
       provider: 'gemini',
       displayName: 'Gemini 3.5 Transcribe (Voice)',
@@ -186,12 +176,14 @@ export function inferModelInfo(
       lower.includes('imagen') ||
       lower.includes('veo') ||
       lower.includes('aqa') ||
-      lower.includes('tts')
+      lower.includes('tts') ||
+      lower.startsWith('gemini-1.') ||
+      lower.startsWith('gemini-2.0')
     ) {
       return null;
     }
     const isTranscribeOnly = lower.includes('transcribe');
-    const supportsAudio = isTranscribeOnly || lower.includes('2.5') || lower.includes('2.0');
+    const supportsAudio = isTranscribeOnly || lower.includes('2.5') || lower.includes('3.');
     return {
       id,
       provider: 'gemini',

@@ -1,4 +1,5 @@
 import { Plus } from 'lucide-react';
+import { memo } from 'react';
 import {
   PRIMARY_NAV_ITEMS,
   type NavItemConfig,
@@ -12,7 +13,11 @@ interface BottomNavProps {
   onOpenQuickAdd: () => void;
 }
 
-export function BottomNav({ activeTab, onSelectTab, onOpenQuickAdd }: BottomNavProps) {
+export const BottomNav = memo(function BottomNav({
+  activeTab,
+  onSelectTab,
+  onOpenQuickAdd,
+}: BottomNavProps) {
   const leftItems = PRIMARY_NAV_ITEMS.slice(0, 2);
   const rightItems = PRIMARY_NAV_ITEMS.slice(2, 4);
 
@@ -52,7 +57,7 @@ export function BottomNav({ activeTab, onSelectTab, onOpenQuickAdd }: BottomNavP
         <div className="absolute left-1/2 -top-6 -translate-x-1/2 z-20">
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -inset-2.5 rounded-full bg-[#8215F5]/25 blur-xl"
+            className="pointer-events-none absolute -inset-3 rounded-full bg-[radial-gradient(circle,rgba(130,21,245,0.34)_0%,rgba(130,21,245,0)_70%)]"
           />
           <button
             type="button"
@@ -151,4 +156,4 @@ export function BottomNav({ activeTab, onSelectTab, onOpenQuickAdd }: BottomNavP
       </div>
     </nav>
   );
-}
+});

@@ -62,42 +62,61 @@ const PROVIDER_META: Record<
 function statusPresentation(status: AiKeyStatus): {
   label: string;
   toneClass: string;
+  isPermanentFailure: boolean;
 } {
   switch (status) {
     case 'connected':
       return {
         label: 'Connected',
         toneClass: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/12 border-emerald-500/25',
+        isPermanentFailure: false,
+      };
+    case 'temporarily_unavailable':
+      return {
+        label: 'Temporarily unavailable',
+        toneClass: 'text-amber-600 dark:text-amber-300 bg-amber-500/12 border-amber-500/25',
+        isPermanentFailure: false,
       };
     case 'quota_exceeded':
       return {
-        label: 'Quota reached',
+        label: 'Quota exhausted',
         toneClass: 'text-amber-600 dark:text-amber-300 bg-amber-500/12 border-amber-500/25',
+        isPermanentFailure: false,
       };
     case 'rate_limited':
       return {
         label: 'Rate limited',
         toneClass: 'text-amber-600 dark:text-amber-300 bg-amber-500/12 border-amber-500/25',
+        isPermanentFailure: false,
+      };
+    case 'model_error':
+      return {
+        label: 'Model unavailable',
+        toneClass: 'text-amber-600 dark:text-amber-300 bg-amber-500/12 border-amber-500/25',
+        isPermanentFailure: false,
       };
     case 'invalid':
       return {
         label: 'Invalid key',
         toneClass: 'text-rose-600 dark:text-rose-400 bg-rose-500/12 border-rose-500/25',
+        isPermanentFailure: true,
       };
     case 'disabled':
       return {
         label: 'Disabled',
         toneClass: 'text-ink-faint bg-canvas border-edge',
+        isPermanentFailure: false,
       };
     default:
       return {
-        label: 'Error',
-        toneClass: 'text-rose-600 dark:text-rose-400 bg-rose-500/12 border-rose-500/25',
+        label: 'Temporarily unavailable',
+        toneClass: 'text-amber-600 dark:text-amber-300 bg-amber-500/12 border-amber-500/25',
+        isPermanentFailure: false,
       };
   }
 }
 
-function formatShortTime(iso: string | null): string {
+function formatShortTime(iso: string | null | undefined): string {
   if (!iso) return 'Never';
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return 'Never';
@@ -107,6 +126,16 @@ function formatShortTime(iso: string | null): string {
   const diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return `${diffHr}h ago`;
   return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(new Date(ts));
+}
+
+function formatCooldownRemaining(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts) || ts <= Date.now()) return null;
+  const diffSec = Math.ceil((ts - Date.now()) / 1000);
+  if (diffSec < 60) return `${diffSec}s`;
+  const diffMin = Math.ceil(diffSec / 60);
+  return `${diffMin}m`;
 }
 
 function formatTokens(val: number | null): string {
@@ -124,21 +153,34 @@ function formatUsd(val: number | null): string {
   return `$${val.toFixed(3)}`;
 }
 
+// Lightweight client cache so navigating to/from Settings does not trigger redundant API calls
+// or external provider health checks on every render/mount.
+const SETTINGS_CACHE_TTL_MS = 30_000;
+let cachedManagerState: { data: AiProviderManagerState; fetchedAt: number } | null = null;
+let cachedModelsByProvider: Record<ActiveAiProviderId, AiModelInfo[]> = { gemini: [], openai: [] };
+let cachedModelsSource: Record<ActiveAiProviderId, 'live' | 'catalog'> = {
+  gemini: 'catalog',
+  openai: 'catalog',
+};
+
 export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectionProps) {
   const [activeTab, setActiveTab] = useState<ManagerTab>('keys');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!cachedManagerState);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [state, setState] = useState<AiProviderManagerState | null>(null);
+  const [state, setState] = useState<AiProviderManagerState | null>(
+    cachedManagerState?.data ?? null,
+  );
 
-  // Live / catalog models per provider
-  const [modelsByProvider, setModelsByProvider] = useState<Record<ActiveAiProviderId, AiModelInfo[]>>({
-    gemini: [],
-    openai: [],
-  });
-  const [modelsSource, setModelsSource] = useState<Record<ActiveAiProviderId, 'live' | 'catalog'>>({
-    gemini: 'catalog',
-    openai: 'catalog',
-  });
+  // Catalog / live-synced models per provider (populated from catalog on load; live fetch is manual only)
+  const [modelsByProvider, setModelsByProvider] = useState<Record<ActiveAiProviderId, AiModelInfo[]>>(
+    () =>
+      cachedModelsByProvider.gemini.length > 0 || cachedModelsByProvider.openai.length > 0
+        ? cachedModelsByProvider
+        : cachedManagerState?.data.catalogModels ?? { gemini: [], openai: [] },
+  );
+  const [modelsSource, setModelsSource] = useState<Record<ActiveAiProviderId, 'live' | 'catalog'>>(
+    () => cachedModelsSource,
+  );
   const [refreshingModels, setRefreshingModels] = useState<ActiveAiProviderId | null>(null);
 
   // Add new key form state (kept strictly in memory, cleared on submit)
@@ -162,17 +204,40 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
   const [deletingKeyId, setDeletingKeyId] = useState<string | null>(null);
 
   // Routing & Fallback draft state
-  const [draftSettings, setDraftSettings] = useState<AiProviderSettings | null>(null);
+  const [draftSettings, setDraftSettings] = useState<AiProviderSettings | null>(
+    cachedManagerState?.data.settings ?? null,
+  );
   const [savingSettings, setSavingSettings] = useState(false);
   const [routingError, setRoutingError] = useState<string | null>(null);
+
+  const updateCachedState = useCallback(
+    (updater: (prev: AiProviderManagerState | null) => AiProviderManagerState | null) => {
+      setState((prev) => {
+        const next = updater(prev);
+        if (next) {
+          cachedManagerState = { data: next, fetchedAt: Date.now() };
+        }
+        return next;
+      });
+    },
+    [],
+  );
 
   const loadModelsForProvider = useCallback(
     async (provider: ActiveAiProviderId, keyId?: string | null) => {
       setRefreshingModels(provider);
       try {
         const res = await aiSettingsApi.listModels({ provider, keyId });
-        setModelsByProvider((prev) => ({ ...prev, [provider]: res.models }));
-        setModelsSource((prev) => ({ ...prev, [provider]: res.source }));
+        setModelsByProvider((prev) => {
+          const next = { ...prev, [provider]: res.models };
+          cachedModelsByProvider = next;
+          return next;
+        });
+        setModelsSource((prev) => {
+          const next = { ...prev, [provider]: res.source };
+          cachedModelsSource = next;
+          return next;
+        });
       } catch {
         // Keep current catalog if live refresh fails
       } finally {
@@ -182,30 +247,52 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
     [],
   );
 
-  const loadManagerState = useCallback(async () => {
+  // Safe DB-only status load: NEVER runs external Gemini/OpenAI provider checks automatically.
+  const loadManagerState = useCallback(async (force = false) => {
+    if (
+      !force &&
+      cachedManagerState &&
+      Date.now() - cachedManagerState.fetchedAt < SETTINGS_CACHE_TTL_MS
+    ) {
+      setState(cachedManagerState.data);
+      setDraftSettings((prev) => prev ?? cachedManagerState!.data.settings);
+      if (cachedManagerState.data.catalogModels) {
+        setModelsByProvider((prev) => ({
+          gemini: prev.gemini.length > 0 ? prev.gemini : cachedManagerState!.data.catalogModels!.gemini,
+          openai: prev.openai.length > 0 ? prev.openai : cachedManagerState!.data.catalogModels!.openai,
+        }));
+      }
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
     setLoadError(null);
     try {
       const data = await aiSettingsApi.getState();
+      cachedManagerState = { data, fetchedAt: Date.now() };
       setState(data);
       setDraftSettings(data.settings);
 
-      // Load model catalogs in parallel (using first enabled key per provider for live discovery)
-      const firstGemini = data.keys.find((k) => k.provider === 'gemini' && k.enabled)?.id ?? null;
-      const firstOpenAi = data.keys.find((k) => k.provider === 'openai' && k.enabled)?.id ?? null;
-      void Promise.all([
-        loadModelsForProvider('gemini', firstGemini),
-        loadModelsForProvider('openai', firstOpenAi),
-      ]);
+      if (data.catalogModels) {
+        setModelsByProvider((prev) => {
+          const next = {
+            gemini: prev.gemini.length > 0 ? prev.gemini : data.catalogModels!.gemini,
+            openai: prev.openai.length > 0 ? prev.openai : data.catalogModels!.openai,
+          };
+          cachedModelsByProvider = next;
+          return next;
+        });
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Could not load AI provider settings.');
     } finally {
       setLoading(false);
     }
-  }, [loadModelsForProvider]);
+  }, []);
 
   useEffect(() => {
-    void loadManagerState();
+    void loadManagerState(false);
   }, [loadManagerState]);
 
   const keys = state?.keys ?? [];
@@ -233,13 +320,19 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
     [modelsByProvider],
   );
 
-  const connectedProviders = useMemo(() => {
-    const connected = new Set<ActiveAiProviderId>();
-    for (const k of keys) {
-      if (k.enabled && k.status === 'connected') connected.add(k.provider);
-    }
-    return connected;
-  }, [keys]);
+  const providerSummaryStatus = useMemo(() => {
+    const compute = (pid: ActiveAiProviderId): 'connected' | 'attention' | 'legacy' | 'none' => {
+      const providerKeys = keys.filter((k) => k.provider === pid && k.enabled);
+      if (providerKeys.some((k) => k.status === 'connected')) return 'connected';
+      if (providerKeys.length > 0) return 'attention';
+      if (pid === 'gemini' && Boolean(state?.legacyGeminiConfigured)) return 'legacy';
+      return 'none';
+    };
+    return {
+      gemini: compute('gemini'),
+      openai: compute('openai'),
+    };
+  }, [keys, state?.legacyGeminiConfigured]);
 
   const handleTestNewKey = async () => {
     if (!newApiKey.trim() || testingNewKey) return;
@@ -285,8 +378,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
       setNewKeyTest(null);
       setShowNewKey(false);
       setAddFormOpen(false);
-      setState((prev) => (prev ? { ...prev, keys: [key, ...prev.keys] } : prev));
-      void loadModelsForProvider(key.provider, key.id);
+      updateCachedState((prev) => (prev ? { ...prev, keys: [key, ...prev.keys] } : prev));
       onNotify('API key encrypted & saved', `${key.label} (${key.maskedKey})`);
     } catch (err) {
       onNotify(
@@ -303,16 +395,24 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
     setTestingKeyId(key.id);
     try {
       const { test, key: updated } = await aiSettingsApi.testSavedKey(key.id);
-      setState((prev) =>
+      updateCachedState((prev) =>
         prev ? { ...prev, keys: prev.keys.map((k) => (k.id === key.id ? updated : k)) } : prev,
       );
       if (test.valid && test.availableModels.length > 0) {
-        setModelsByProvider((prev) => ({ ...prev, [key.provider]: test.availableModels }));
-        setModelsSource((prev) => ({ ...prev, [key.provider]: 'live' }));
+        setModelsByProvider((prev) => {
+          const next = { ...prev, [key.provider]: test.availableModels };
+          cachedModelsByProvider = next;
+          return next;
+        });
+        setModelsSource((prev) => {
+          const next = { ...prev, [key.provider]: 'live' as const };
+          cachedModelsSource = next;
+          return next;
+        });
       }
-      onNotify(test.valid ? 'Key verified' : 'Key check failed', test.message);
+      onNotify(test.valid ? 'Connection test passed' : 'Connection test failed', test.message);
     } catch (err) {
-      onNotify('Key test failed', err instanceof Error ? err.message : 'Please try again.');
+      onNotify('Connection test failed', err instanceof Error ? err.message : 'Please try again.');
     } finally {
       setTestingKeyId(null);
     }
@@ -326,7 +426,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
         keyId: key.id,
         enabled: !key.enabled,
       });
-      setState((prev) =>
+      updateCachedState((prev) =>
         prev ? { ...prev, keys: prev.keys.map((k) => (k.id === key.id ? updated : k)) } : prev,
       );
       onNotify(updated.enabled ? 'Key enabled' : 'Key disabled', updated.label);
@@ -348,7 +448,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
           ? { apiKey: editRotateKey.trim(), verifyBeforeSave: true }
           : {}),
       });
-      setState((prev) =>
+      updateCachedState((prev) =>
         prev ? { ...prev, keys: prev.keys.map((k) => (k.id === key.id ? updated : k)) } : prev,
       );
       setEditingKeyId(null);
@@ -366,7 +466,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
     setDeletingKeyId(key.id);
     try {
       await aiSettingsApi.deleteKey(key.id);
-      setState((prev) =>
+      updateCachedState((prev) =>
         prev ? { ...prev, keys: prev.keys.filter((k) => k.id !== key.id) } : prev,
       );
       setConfirmDeleteKeyId(null);
@@ -450,7 +550,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
         voiceModel: draftSettings.voiceModel,
         allowLegacyFallback: draftSettings.allowLegacyFallback,
       });
-      setState((prev) => (prev ? { ...prev, settings } : prev));
+      updateCachedState((prev) => (prev ? { ...prev, settings } : prev));
       setDraftSettings(settings);
       onNotify(
         'AI routing saved',
@@ -484,43 +584,51 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
         <button
           type="button"
           disabled={loading}
-          onClick={() => void loadManagerState()}
-          title="Refresh provider status"
+          onClick={() => void loadManagerState(true)}
+          title="Reload saved status without calling external AI APIs"
           className="h-8 px-2.5 rounded-lg bg-canvas hover:bg-elevated border border-edge text-xs text-ink-muted hover:text-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-accent-soft' : ''}`} />
-          <span>Refresh</span>
+          <span>Refresh status</span>
         </button>
       </div>
 
       {/* Connected provider status strip */}
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
         {(['gemini', 'openai'] as ActiveAiProviderId[]).map((pid) => {
-          const isConnected = connectedProviders.has(pid);
-          const isLegacyOnly =
-            pid === 'gemini' && !isConnected && Boolean(state?.legacyGeminiConfigured);
+          const summary = providerSummaryStatus[pid];
           return (
             <span
               key={pid}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium ${
-                isConnected
+                summary === 'connected'
                   ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-600 dark:text-emerald-400'
-                  : isLegacyOnly
-                    ? 'bg-[#8215F5]/10 border-[#8215F5]/25 text-accent-soft'
-                    : 'bg-canvas border-edge text-ink-faint'
+                  : summary === 'attention'
+                    ? 'bg-amber-500/10 border-amber-500/25 text-amber-600 dark:text-amber-300'
+                    : summary === 'legacy'
+                      ? 'bg-[#8215F5]/10 border-[#8215F5]/25 text-accent-soft'
+                      : 'bg-canvas border-edge text-ink-faint'
               }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  isConnected
+                  summary === 'connected'
                     ? 'bg-emerald-500'
-                    : isLegacyOnly
-                      ? 'bg-[#8215F5]'
-                      : 'bg-ink-faint/50'
+                    : summary === 'attention'
+                      ? 'bg-amber-500'
+                      : summary === 'legacy'
+                        ? 'bg-[#8215F5]'
+                        : 'bg-ink-faint/50'
                 }`}
               />
               {PROVIDER_META[pid].shortName}:{' '}
-              {isConnected ? 'Connected' : isLegacyOnly ? 'Server fallback' : 'Not connected'}
+              {summary === 'connected'
+                ? 'Ready'
+                : summary === 'attention'
+                  ? 'Needs attention'
+                  : summary === 'legacy'
+                    ? 'Server fallback'
+                    : 'Not connected'}
             </span>
           );
         })}
@@ -844,8 +952,15 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                                 </div>
                                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-faint">
                                   <span className="font-mono text-ink-muted">{key.maskedKey}</span>
-                                  <span>Tested: {formatShortTime(key.lastTestedAt)}</span>
-                                  <span>Used: {formatShortTime(key.lastUsedAt)}</span>
+                                  <span>
+                                    Auth test: {formatShortTime(key.lastTestedAt)}
+                                    {key.lastTestValid === true
+                                      ? ' (OK)'
+                                      : key.lastTestValid === false
+                                        ? ' (Failed)'
+                                        : ''}
+                                  </span>
+                                  <span>Last success: {formatShortTime(key.lastUsedAt)}</span>
                                 </div>
                               </div>
 
@@ -854,7 +969,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                                   type="button"
                                   disabled={testingKeyId === key.id}
                                   onClick={() => void handleRetestKey(key)}
-                                  title="Test connection"
+                                  title="Test API key connection manually"
                                   className="h-7 px-2 rounded-lg bg-surface hover:bg-elevated border border-edge text-[11px] text-ink-soft hover:text-ink inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                 >
                                   {testingKeyId === key.id ? (
@@ -862,7 +977,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                                   ) : (
                                     <RefreshCw className="w-3 h-3 text-accent-soft" />
                                   )}
-                                  <span className="hidden sm:inline">Test</span>
+                                  <span className="hidden sm:inline">Test connection</span>
                                 </button>
                                 <button
                                   type="button"
@@ -899,10 +1014,41 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                               </div>
                             </div>
 
+                            {(() => {
+                              const cooldownLeft = formatCooldownRemaining(key.cooldownUntil);
+                              if (!cooldownLeft) return null;
+                              return (
+                                <p className="text-[11px] text-amber-600 dark:text-amber-300 leading-snug">
+                                  Cooldown active ({cooldownLeft} remaining) - Kova automatically
+                                  routes to healthy backup models instead of retrying this key.
+                                </p>
+                              );
+                            })()}
+
                             {key.lastError && (
-                              <p className="text-[11px] text-rose-500 dark:text-rose-400 leading-snug">
-                                Latest error: {key.lastError}
-                              </p>
+                              <div
+                                className={`rounded-lg px-2.5 py-2 border text-[11px] leading-snug space-y-1 ${
+                                  badge.isPermanentFailure
+                                    ? 'bg-rose-500/8 border-rose-500/25 text-rose-600 dark:text-rose-400'
+                                    : 'bg-amber-500/8 border-amber-500/25 text-amber-800 dark:text-amber-200/90'
+                                }`}
+                              >
+                                <p>
+                                  <span className="font-medium">
+                                    Latest request error
+                                    {key.lastErrorAt ? ` (${formatShortTime(key.lastErrorAt)})` : ''}:
+                                  </span>{' '}
+                                  {key.lastError}
+                                </p>
+                                {key.provider === 'openai' && key.status === 'quota_exceeded' && (
+                                  <p className="text-[10.5px] opacity-90">
+                                    Note: A connection test can still pass when OpenAI API billing
+                                    credits are depleted because listing models does not consume
+                                    tokens. Add prepaid API credits in OpenAI Platform or set Gemini
+                                    as your primary/backup provider.
+                                  </p>
+                                )}
+                              </div>
                             )}
 
                             {isDeletingConfirm && (

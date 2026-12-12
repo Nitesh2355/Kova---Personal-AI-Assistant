@@ -284,11 +284,24 @@ export type ActiveAiProviderId = 'gemini' | 'openai';
 
 export type AiKeyStatus =
   | 'connected'
+  | 'temporarily_unavailable'
   | 'invalid'
   | 'quota_exceeded'
   | 'rate_limited'
+  | 'model_error'
   | 'error'
   | 'disabled';
+
+export type AiKeyErrorCategory =
+  | 'auth_invalid'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'timeout'
+  | 'outage'
+  | 'model_not_found'
+  | 'model_access'
+  | 'bad_request'
+  | 'internal';
 
 export interface MaskedAiProviderKey {
   id: string;
@@ -298,8 +311,13 @@ export interface MaskedAiProviderKey {
   enabled: boolean;
   status: AiKeyStatus;
   lastTestedAt: string | null;
+  lastTestValid?: boolean | null;
+  lastTestMessage?: string | null;
   lastUsedAt: string | null;
   lastError: string | null;
+  lastErrorAt?: string | null;
+  lastErrorCategory?: AiKeyErrorCategory | null;
+  cooldownUntil?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -356,6 +374,7 @@ export interface AiProviderManagerState {
   keys: MaskedAiProviderKey[];
   settings: AiProviderSettings;
   usage: AiUsageRecord[];
+  catalogModels?: Record<ActiveAiProviderId, AiModelInfo[]>;
   encryptionConfigured: boolean;
   legacyGeminiConfigured: boolean;
   tablesReady: boolean;
@@ -366,6 +385,15 @@ export interface AiKeyTestResult {
   provider: ActiveAiProviderId;
   status: AiKeyStatus;
   message: string;
+  testedAt?: string;
+  checksBillingQuota?: boolean;
   availableModels: AiModelInfo[];
 }
+
+export interface AiExecutionMeta {
+  provider: ActiveAiProviderId;
+  model: string;
+  fallbackUsed: boolean;
+}
+
 

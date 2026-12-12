@@ -119,13 +119,15 @@
   background-color: var(--dock-glass-fallback);
   -webkit-clip-path: url(#kova-dock-clip);
   clip-path: url(#kova-dock-clip);
+  transform: translateZ(0);
+  contain: layout style paint;
 }
 
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .kova-glass-dock {
     background-color: var(--dock-glass-bg);
-    -webkit-backdrop-filter: blur(22px) saturate(165%);
-    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    backdrop-filter: blur(16px) saturate(150%);
   }
 }
 

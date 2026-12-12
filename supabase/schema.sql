@@ -274,13 +274,52 @@ CREATE TABLE IF NOT EXISTS public.ai_provider_keys (
   auth_tag TEXT NOT NULL,
   enabled BOOLEAN NOT NULL DEFAULT TRUE,
   status TEXT NOT NULL DEFAULT 'connected'
-    CHECK (status IN ('connected', 'invalid', 'quota_exceeded', 'rate_limited', 'error', 'disabled')),
+    CHECK (status IN (
+      'connected',
+      'temporarily_unavailable',
+      'invalid',
+      'quota_exceeded',
+      'rate_limited',
+      'model_error',
+      'error',
+      'disabled'
+    )),
   last_tested_at TIMESTAMPTZ,
+  last_test_valid BOOLEAN,
+  last_test_message TEXT,
   last_used_at TIMESTAMPTZ,
   last_error TEXT,
+  last_error_at TIMESTAMPTZ,
+  last_error_category TEXT,
+  cooldown_until TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent upgrade for existing installations (preserves all existing encrypted keys)
+ALTER TABLE public.ai_provider_keys
+  ADD COLUMN IF NOT EXISTS last_test_valid BOOLEAN,
+  ADD COLUMN IF NOT EXISTS last_test_message TEXT,
+  ADD COLUMN IF NOT EXISTS last_error_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS last_error_category TEXT,
+  ADD COLUMN IF NOT EXISTS cooldown_until TIMESTAMPTZ;
+
+ALTER TABLE public.ai_provider_keys
+  DROP CONSTRAINT IF EXISTS ai_provider_keys_status_check;
+
+ALTER TABLE public.ai_provider_keys
+  ADD CONSTRAINT ai_provider_keys_status_check CHECK (
+    status IN (
+      'connected',
+      'temporarily_unavailable',
+      'invalid',
+      'quota_exceeded',
+      'rate_limited',
+      'model_error',
+      'error',
+      'disabled'
+    )
+  );
 
 CREATE INDEX IF NOT EXISTS idx_ai_provider_keys_user_provider
   ON public.ai_provider_keys(user_id, provider, created_at DESC);

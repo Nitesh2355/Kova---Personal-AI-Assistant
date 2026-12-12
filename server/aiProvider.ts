@@ -48,6 +48,8 @@ export interface AiProviderTestOutput {
   provider: ActiveAiProviderId;
   status: AiKeyStatus;
   message: string;
+  testedAt: string;
+  checksBillingQuota: boolean;
   availableModels: AiModelInfo[];
 }
 
@@ -61,6 +63,7 @@ export type AiFailureCategory =
   | 'timeout'
   | 'outage'
   | 'model_not_found'
+  | 'model_access'
   | 'not_configured'
   | 'internal';
 
@@ -96,9 +99,9 @@ export class AiServiceError extends Error {
   }
 
   /**
-   * Automatic fallback is ONLY allowed on quota exhaustion, temporary rate limiting,
-   * timeouts, service outages, or unavailable models. Never fallback on invalid keys,
-   * auth failures, or malformed requests.
+   * Automatic fallback is allowed on quota exhaustion, temporary rate limits,
+   * timeouts, transient outages, or model availability/permission mismatches.
+   * Never retry or mask invalid API keys, authentication failures, or malformed requests.
    */
   get isFallbackEligible(): boolean {
     return (
@@ -106,10 +109,41 @@ export class AiServiceError extends Error {
       this.failureCategory === 'rate_limited' ||
       this.failureCategory === 'timeout' ||
       this.failureCategory === 'outage' ||
-      this.failureCategory === 'model_not_found'
+      this.failureCategory === 'model_not_found' ||
+      this.failureCategory === 'model_access'
     );
   }
 
+  /**
+   * Only brief transient service/network outages are eligible for a single short retry
+   * when no healthy fallback candidate is available. Never retry quota exhaustion,
+   * auth errors, timeouts, or bad requests.
+   */
+  get isTransientRetryable(): boolean {
+    return this.failureCategory === 'outage';
+  }
+
+  /**
+   * Cooldown duration before attempting this key again when healthier alternatives exist.
+   */
+  get cooldownMs(): number {
+    switch (this.failureCategory) {
+      case 'quota_exhausted':
+        return 20 * 60 * 1000; // 20 minutes - avoid hammering exhausted billing/daily quota
+      case 'rate_limited':
+        return 45 * 1000; // 45 seconds
+      case 'outage':
+      case 'timeout':
+        return 60 * 1000; // 60 seconds
+      default:
+        return 0;
+    }
+  }
+
+  /**
+   * Maps failure category to accurate key health status.
+   * Never classifies temporary network/outage/timeout/model issues as an invalid key.
+   */
   get keyStatusImpact(): AiKeyStatus | null {
     switch (this.failureCategory) {
       case 'auth_invalid':
@@ -121,7 +155,10 @@ export class AiServiceError extends Error {
       case 'outage':
       case 'timeout':
       case 'internal':
-        return 'error';
+        return 'temporarily_unavailable';
+      case 'model_not_found':
+      case 'model_access':
+        return 'model_error';
       default:
         return null;
     }
@@ -140,6 +177,11 @@ export interface AiRouteCandidate {
 export interface AiExecutionRunner {
   generateText(req: AiGenerateTextRequest): Promise<AiExecutionResult>;
   transcribeAudio(req: AiTranscribeAudioRequest): Promise<AiExecutionResult>;
+  getLastExecution?: () => {
+    provider: ActiveAiProviderId;
+    model: string;
+    fallbackUsed: boolean;
+  } | null;
 }
 
 /**
@@ -273,7 +315,13 @@ export function classifyGeminiError(err: unknown, model: string): AiServiceError
   if (err instanceof AiServiceError) return err;
 
   const details = extractGeminiErrorDetails(err);
-  const lower = `${details.providerCode ?? ''} ${details.message}`.toLowerCase();
+  const errObj = err as { name?: unknown; code?: unknown; cause?: { name?: unknown; code?: unknown; message?: unknown } } | null;
+  const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+  const errCode = typeof errObj?.code === 'string' ? errObj.code : '';
+  const causeText = errObj?.cause
+    ? `${typeof errObj.cause.name === 'string' ? errObj.cause.name : ''} ${typeof errObj.cause.code === 'string' ? errObj.cause.code : ''} ${typeof errObj.cause.message === 'string' ? errObj.cause.message : ''}`
+    : '';
+  const lower = `${errName} ${errCode} ${causeText} ${details.providerCode ?? ''} ${details.message}`.toLowerCase();
 
   if (
     details.providerCode === 'API_KEY_INVALID' ||
@@ -297,14 +345,22 @@ export function classifyGeminiError(err: unknown, model: string): AiServiceError
     details.providerCode === 'PERMISSION_DENIED' ||
     lower.includes('permission_denied')
   ) {
+    const isExplicitKeyAuthFailure =
+      lower.includes('api key not valid') ||
+      lower.includes('api_key_invalid') ||
+      lower.includes('revoked') ||
+      lower.includes('expired') ||
+      lower.includes('unregistered callers');
     return new AiServiceError({
       statusCode: 403,
-      userMessage: 'Gemini API key does not have permission for this model or request.',
+      userMessage: isExplicitKeyAuthFailure
+        ? 'Gemini rejected this API key. Verify or rotate your key in Settings -> AI Providers.'
+        : `Gemini API key does not have access to model "${model}" (permission restricted).`,
       source: 'gemini',
       providerCode: details.providerCode ?? 'PERMISSION_DENIED',
       model,
       sanitizedProviderMessage: details.message,
-      failureCategory: 'auth_invalid',
+      failureCategory: isExplicitKeyAuthFailure ? 'auth_invalid' : 'model_access',
     });
   }
 
@@ -337,12 +393,13 @@ export function classifyGeminiError(err: unknown, model: string): AiServiceError
       lower.includes('daily') ||
       lower.includes('exceeded your current quota') ||
       lower.includes('billing') ||
-      lower.includes('free_tier');
+      lower.includes('free_tier') ||
+      lower.includes('limit: 0');
     return new AiServiceError({
       statusCode: 429,
       userMessage: isDailyQuota
-        ? 'Gemini daily quota reached for this API key.'
-        : 'Gemini temporary rate limit reached. Please wait a moment and try again.',
+        ? 'Gemini daily or billing quota reached for this API key. Check your Google AI Studio quota or switch to a backup provider.'
+        : 'Gemini temporary rate limit reached. Kova will cool down briefly and retry or use a backup model.',
       source: 'gemini',
       providerCode: isDailyQuota ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
       model,
@@ -370,18 +427,44 @@ export function classifyGeminiError(err: unknown, model: string): AiServiceError
   }
 
   if (
-    details.httpStatus === 503 ||
+    details.httpStatus === 504 ||
+    details.providerCode === 'DEADLINE_EXCEEDED' ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('etimedout') ||
+    lower.includes('timed out') ||
+    lower.includes('timeouterror') ||
+    lower.includes('aborterror') ||
+    lower.includes('operation was aborted')
+  ) {
+    return new AiServiceError({
+      statusCode: 504,
+      userMessage: 'Gemini timed out before completing the response. Please try again in a moment.',
+      source: 'gemini',
+      providerCode: details.providerCode ?? 'DEADLINE_EXCEEDED',
+      model,
+      sanitizedProviderMessage: details.message,
+      failureCategory: 'timeout',
+    });
+  }
+
+  if (
+    details.httpStatus === 500 ||
     details.httpStatus === 502 ||
+    details.httpStatus === 503 ||
+    details.httpStatus === 529 ||
     lower.includes('fetch failed') ||
     lower.includes('enotfound') ||
-    lower.includes('etimedout') ||
     lower.includes('econnreset') ||
+    lower.includes('econnrefused') ||
+    lower.includes('socket') ||
+    lower.includes('und_err') ||
+    lower.includes('overloaded') ||
     lower.includes('unavailable') ||
     lower.includes('network')
   ) {
     return new AiServiceError({
       statusCode: 503,
-      userMessage: 'Gemini is temporarily unavailable due to a service or network issue.',
+      userMessage: 'Gemini is temporarily unavailable due to a transient service or network issue.',
       source: 'gemini',
       providerCode: details.providerCode ?? 'UNAVAILABLE',
       model,
@@ -391,7 +474,7 @@ export function classifyGeminiError(err: unknown, model: string): AiServiceError
   }
 
   return new AiServiceError({
-    statusCode: details.httpStatus && details.httpStatus >= 400 ? details.httpStatus : 500,
+    statusCode: details.httpStatus && details.httpStatus >= 400 ? details.httpStatus : 503,
     userMessage: 'Gemini could not complete that request right now.',
     source: 'gemini',
     providerCode: details.providerCode ?? 'INTERNAL_ERROR',
@@ -413,9 +496,13 @@ function createGeminiSdkClient(apiKey: string, apiVersion?: 'v1' | 'v1beta'): Go
   });
 }
 
+/**
+ * `thinkingLevel` is strictly supported on Gemini 3 and Gemini 4 series models.
+ * Sending `thinkingLevel` to Gemini 2.5 models causes API rejections/instability.
+ */
 function modelSupportsThinkingConfig(model: string): boolean {
   const lower = model.toLowerCase();
-  return lower.includes('gemini-4') || lower.includes('gemini-2.5') || lower.includes('gemini-3');
+  return lower.includes('gemini-4') || lower.includes('gemini-3');
 }
 
 export class GeminiProviderAdapter implements AiProviderAdapter {
@@ -591,6 +678,7 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
   }
 
   async testKey(apiKey: string): Promise<AiProviderTestOutput> {
+    const testedAt = new Date().toISOString();
     try {
       const models = await this.listModels(apiKey);
       const verifiedCount = models.filter((m) => m.availability === 'verified').length;
@@ -600,8 +688,10 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
         status: 'connected',
         message:
           verifiedCount > 0
-            ? `Connected to Google Gemini (${verifiedCount} models verified).`
-            : 'Connected to Google Gemini.',
+            ? `Key authenticated with Google Gemini (${verifiedCount} models accessible). Connection tests verify key validity only - runtime quotas and uptime still apply.`
+            : 'Key authenticated with Google Gemini. Connection tests verify key validity only.',
+        testedAt,
+        checksBillingQuota: false,
         availableModels: models,
       };
     } catch (err) {
@@ -609,8 +699,10 @@ export class GeminiProviderAdapter implements AiProviderAdapter {
       return {
         valid: false,
         provider: 'gemini',
-        status: classified.keyStatusImpact ?? 'error',
+        status: classified.keyStatusImpact ?? 'temporarily_unavailable',
         message: classified.userMessage,
+        testedAt,
+        checksBillingQuota: false,
         availableModels: getCatalogModels('gemini'),
       };
     }
@@ -693,14 +785,20 @@ export function classifyOpenAiError(
   }
 
   if (status === 403) {
+    const isKeyRevoked =
+      lower.includes('invalid_api_key') ||
+      lower.includes('revoked') ||
+      lower.includes('deactivated');
     return new AiServiceError({
       statusCode: 403,
-      userMessage: 'OpenAI API key does not have access to this model or organization.',
+      userMessage: isKeyRevoked
+        ? 'OpenAI rejected this API key. Check or rotate your key in Settings -> AI Providers.'
+        : `OpenAI API key does not have access to model "${model}" or this project permission.`,
       source: 'openai',
       providerCode: code || 'FORBIDDEN',
       model,
       sanitizedProviderMessage: sanitized,
-      failureCategory: 'auth_invalid',
+      failureCategory: isKeyRevoked ? 'auth_invalid' : 'model_access',
     });
   }
 
@@ -720,14 +818,16 @@ export function classifyOpenAiError(
     const isQuotaExhausted =
       code === 'insufficient_quota' ||
       type === 'insufficient_quota' ||
+      lower.includes('insufficient_quota') ||
       lower.includes('exceeded your current quota') ||
       lower.includes('billing') ||
-      lower.includes('hard limit');
+      lower.includes('hard limit') ||
+      lower.includes('check your plan');
     return new AiServiceError({
       statusCode: 429,
       userMessage: isQuotaExhausted
-        ? 'OpenAI quota or billing limit reached for this API key.'
-        : 'OpenAI temporary rate limit reached. Please wait a moment and try again.',
+        ? 'OpenAI API billing quota is exhausted for this key. OpenAI API credits are billed separately from ChatGPT subscriptions - add API billing credits in OpenAI Platform or switch to a backup provider.'
+        : 'OpenAI temporary rate limit reached. Kova will cool down briefly or switch to a backup provider.',
       source: 'openai',
       providerCode: isQuotaExhausted ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
       model,
@@ -1044,6 +1144,7 @@ export class OpenAiProviderAdapter implements AiProviderAdapter {
   }
 
   async testKey(apiKey: string): Promise<AiProviderTestOutput> {
+    const testedAt = new Date().toISOString();
     try {
       const models = await this.listModels(apiKey);
       const verifiedCount = models.filter((m) => m.availability === 'verified').length;
@@ -1053,8 +1154,10 @@ export class OpenAiProviderAdapter implements AiProviderAdapter {
         status: 'connected',
         message:
           verifiedCount > 0
-            ? `Connected to OpenAI (${verifiedCount} models available).`
-            : 'Connected to OpenAI.',
+            ? `Key authenticated with OpenAI (${verifiedCount} models listed). Note: connection tests verify key validity only - active OpenAI API billing credits are still required for chat requests.`
+            : 'Key authenticated with OpenAI. Note: active OpenAI API billing credits are still required for chat requests.',
+        testedAt,
+        checksBillingQuota: false,
         availableModels: models,
       };
     } catch (err) {
@@ -1065,8 +1168,10 @@ export class OpenAiProviderAdapter implements AiProviderAdapter {
       return {
         valid: false,
         provider: 'openai',
-        status: classified.keyStatusImpact ?? 'error',
+        status: classified.keyStatusImpact ?? 'temporarily_unavailable',
         message: classified.userMessage,
+        testedAt,
+        checksBillingQuota: false,
         availableModels: getCatalogModels('openai'),
       };
     }
@@ -1093,18 +1198,25 @@ export interface FallbackAttemptOutcome {
   error?: AiServiceError;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Executes an AI call across an ordered list of configured provider/model candidates.
  * - Tries candidates sequentially (capped to prevent infinite loops).
- * - Automatically falls back ONLY on quota exhaustion, temporary rate limits, timeouts,
- *   service outages, or unavailable models.
- * - Fails immediately (no retry/fallback) on invalid API keys, auth failures, or bad requests.
+ * - Performs at most ONE short jittered retry ONLY for brief transient outages when no
+ *   fallback candidate remains (never retries quota exhaustion, auth errors, or bad requests).
+ * - Automatically falls back on quota exhaustion, temporary rate limits, timeouts,
+ *   service outages, or model availability/access mismatches.
+ * - Fails immediately (no retry/fallback) on invalid API keys or malformed requests.
  */
 export async function executeWithFallback(params: {
   candidates: AiRouteCandidate[];
   mode: 'text' | 'audio';
   textRequest?: AiGenerateTextRequest;
   audioRequest?: AiTranscribeAudioRequest;
+  retryDelayMs?: number;
   onAttemptComplete?: (outcome: FallbackAttemptOutcome) => Promise<void> | void;
 }): Promise<AiExecutionResult> {
   const limited = params.candidates.slice(0, MAX_FALLBACK_CANDIDATES);
@@ -1119,99 +1231,113 @@ export async function executeWithFallback(params: {
     });
   }
 
+  const baseRetryDelayMs = params.retryDelayMs ?? 550;
   let lastError: AiServiceError | null = null;
 
   for (let i = 0; i < limited.length; i++) {
     const candidate = limited[i];
     const adapter = getProviderAdapter(candidate.provider);
+    const hasNext = i < limited.length - 1;
+    // Allow 1 bounded transient retry ONLY when no fallback candidate remains so we don't add latency
+    // before falling over to a healthy backup, while still recovering from brief single-provider blips.
+    const maxAttemptsForCandidate = hasNext ? 1 : 2;
 
-    try {
-      const result =
-        params.mode === 'audio'
-          ? await adapter.transcribeAudio({
-              apiKey: candidate.apiKey,
-              model: candidate.model,
-              request: params.audioRequest!,
-            })
-          : await adapter.generateText({
-              apiKey: candidate.apiKey,
-              model: candidate.model,
-              request: params.textRequest!,
+    for (let attempt = 1; attempt <= maxAttemptsForCandidate; attempt++) {
+      try {
+        const result =
+          params.mode === 'audio'
+            ? await adapter.transcribeAudio({
+                apiKey: candidate.apiKey,
+                model: candidate.model,
+                request: params.audioRequest!,
+              })
+            : await adapter.generateText({
+                apiKey: candidate.apiKey,
+                model: candidate.model,
+                request: params.textRequest!,
+              });
+
+        if (params.onAttemptComplete) {
+          try {
+            await params.onAttemptComplete({
+              candidate,
+              success: true,
+              usage: result.usage,
             });
-
-      if (params.onAttemptComplete) {
-        try {
-          await params.onAttemptComplete({
-            candidate,
-            success: true,
-            usage: result.usage,
-          });
-        } catch {
-          // Usage tracking must never break a successful user AI response
+          } catch {
+            // Usage tracking must never break a successful user AI response
+          }
         }
-      }
 
-      return {
-        text: result.text,
-        provider: candidate.provider,
-        model: candidate.model,
-        usage: result.usage,
-        keyId: candidate.keyId,
-        fallbackUsed: i > 0,
-      };
-    } catch (err) {
-      const serviceErr =
-        err instanceof AiServiceError
-          ? err
-          : new AiServiceError({
-              statusCode: 500,
-              userMessage: 'AI provider failed to complete the request.',
-              source: candidate.provider,
-              model: candidate.model,
-              sanitizedProviderMessage: sanitizeSecretText(
-                err instanceof Error ? err.message : 'Unknown error',
-              ),
-              failureCategory: 'internal',
+        return {
+          text: result.text,
+          provider: candidate.provider,
+          model: candidate.model,
+          usage: result.usage,
+          keyId: candidate.keyId,
+          fallbackUsed: i > 0,
+        };
+      } catch (err) {
+        const serviceErr =
+          err instanceof AiServiceError
+            ? err
+            : new AiServiceError({
+                statusCode: 503,
+                userMessage: 'AI provider temporarily failed to complete the request.',
+                source: candidate.provider,
+                model: candidate.model,
+                sanitizedProviderMessage: sanitizeSecretText(
+                  err instanceof Error ? err.message : 'Unknown error',
+                ),
+                failureCategory: 'outage',
+              });
+
+        lastError = serviceErr;
+
+        // Brief single retry on transient outage when this is the last candidate
+        if (attempt < maxAttemptsForCandidate && serviceErr.isTransientRetryable) {
+          const jitter = Math.floor(Math.random() * Math.max(20, Math.round(baseRetryDelayMs * 0.35)));
+          await sleep(baseRetryDelayMs + jitter);
+          continue;
+        }
+
+        if (params.onAttemptComplete) {
+          try {
+            await params.onAttemptComplete({
+              candidate,
+              success: false,
+              error: serviceErr,
             });
-
-      lastError = serviceErr;
-
-      if (params.onAttemptComplete) {
-        try {
-          await params.onAttemptComplete({
-            candidate,
-            success: false,
-            error: serviceErr,
-          });
-        } catch {
-          // Non-blocking error telemetry
+          } catch {
+            // Non-blocking error telemetry
+          }
         }
-      }
 
-      const hasNext = i < limited.length - 1;
-      if (!hasNext || !serviceErr.isFallbackEligible) {
-        throw serviceErr;
-      }
+        if (!hasNext || !serviceErr.isFallbackEligible) {
+          throw serviceErr;
+        }
 
-      console.warn('[Kova AI Fallback]', {
-        fromProvider: candidate.provider,
-        fromModel: candidate.model,
-        reason: serviceErr.failureCategory,
-        code: serviceErr.providerCode,
-        nextProvider: limited[i + 1].provider,
-        nextModel: limited[i + 1].model,
-      });
+        console.warn('[Kova AI Fallback]', {
+          fromProvider: candidate.provider,
+          fromModel: candidate.model,
+          reason: serviceErr.failureCategory,
+          code: serviceErr.providerCode,
+          nextProvider: limited[i + 1].provider,
+          nextModel: limited[i + 1].model,
+        });
+        break;
+      }
     }
   }
 
   throw (
     lastError ??
     new AiServiceError({
-      statusCode: 500,
+      statusCode: 503,
       userMessage: 'All configured AI providers failed.',
       source: 'server',
       providerCode: 'ALL_PROVIDERS_FAILED',
-      failureCategory: 'internal',
+      failureCategory: 'outage',
     })
   );
 }

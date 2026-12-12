@@ -1,5 +1,5 @@
 import { ArrowRight, Lightbulb, Loader2, Mic, Plus, Sparkles } from 'lucide-react';
-import { useMemo, useState, type FormEvent } from 'react';
+import { memo, useMemo, useState, type FormEvent } from 'react';
 import {
   formatCurrentDate,
   getGreeting,
@@ -40,7 +40,7 @@ interface HomeDashboardProps {
   onOpenAiRecommendations: () => void;
 }
 
-export function HomeDashboard({
+export const HomeDashboard = memo(function HomeDashboard({
   profile,
   categories,
   items,
@@ -554,4 +554,4 @@ export function HomeDashboard({
       </div>
     </div>
   );
-}
+});

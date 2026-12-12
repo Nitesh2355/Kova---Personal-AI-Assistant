@@ -283,7 +283,12 @@ export const aiApi = {
     audioBase64: string,
     mimeType: string,
     voiceLanguage: VoiceLanguage,
-  ): Promise<{ transcript: string }> {
+  ): Promise<{
+    transcript: string;
+    provider?: ActiveAiProviderId;
+    model?: string;
+    fallbackUsed?: boolean;
+  }> {
     return postAi('/api/ai/transcribe', { audioBase64, mimeType, voiceLanguage });
   },
 
@@ -293,12 +298,22 @@ export const aiApi = {
     voiceLanguage: VoiceLanguage;
     categories: Category[];
     recentItems: Item[];
-  }): Promise<{ interpretation: VoiceInterpretationResult }> {
+  }): Promise<{
+    interpretation: VoiceInterpretationResult;
+    provider?: ActiveAiProviderId;
+    model?: string;
+    fallbackUsed?: boolean;
+  }> {
     const key = `${params.voiceLanguage}|${params.timezone}|${params.transcript.trim().toLowerCase()}`;
     const existing = inFlightInterpret.get(key);
     if (existing) return existing;
 
-    const promise = postAi<{ interpretation: VoiceInterpretationResult }>('/api/ai/interpret', {
+    const promise = postAi<{
+      interpretation: VoiceInterpretationResult;
+      provider?: ActiveAiProviderId;
+      model?: string;
+      fallbackUsed?: boolean;
+    }>('/api/ai/interpret', {
       transcript: params.transcript,
       timezone: params.timezone,
       voiceLanguage: params.voiceLanguage,
@@ -334,7 +349,13 @@ export const aiApi = {
     habitLogs?: HabitLog[];
     productivity?: ProductivityMetrics;
     weeklyReviewContext?: string;
-  }): Promise<{ reply: string; updatedSummary?: string | null }> {
+  }): Promise<{
+    reply: string;
+    updatedSummary?: string | null;
+    provider?: ActiveAiProviderId;
+    model?: string;
+    fallbackUsed?: boolean;
+  }> {
     return postAi('/api/ai/chat', {
       message: params.message,
       history: params.history.slice(-15).map((m) => ({ role: m.role, content: m.content })),
@@ -363,7 +384,12 @@ export const aiApi = {
     habitLogs?: HabitLog[];
     productivity?: ProductivityMetrics;
     dismissedTitles?: string[];
-  }): Promise<{ recommendations: AiRecommendation[] }> {
+  }): Promise<{
+    recommendations: AiRecommendation[];
+    provider?: ActiveAiProviderId;
+    model?: string;
+    fallbackUsed?: boolean;
+  }> {
     return postAi('/api/ai/recommendations', {
       dismissedTitles: params.dismissedTitles || [],
       ...serializeWorkspacePayload(params),
@@ -376,7 +402,13 @@ export const aiApi = {
     timezone: string;
     categories: Category[];
     items: Item[];
-  }): Promise<{ recommendation: AiRecommendation; assistantNote: string }> {
+  }): Promise<{
+    recommendation: AiRecommendation;
+    assistantNote: string;
+    provider?: ActiveAiProviderId;
+    model?: string;
+    fallbackUsed?: boolean;
+  }> {
     return postAi('/api/ai/recommendations/refine', {
       recommendation: params.recommendation,
       instruction: params.instruction,
@@ -408,7 +440,12 @@ export const aiApi = {
     habits?: Habit[];
     habitLogs?: HabitLog[];
     productivity?: ProductivityMetrics;
-  }): Promise<{ review: WeeklyReviewReport }> {
+  }): Promise<{
+    review: WeeklyReviewReport;
+    provider?: ActiveAiProviderId;
+    model?: string;
+    fallbackUsed?: boolean;
+  }> {
     return postAi('/api/ai/weekly-review', serializeWorkspacePayload(params));
   },
 };

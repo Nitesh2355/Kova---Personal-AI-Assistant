@@ -587,44 +587,95 @@ export default function App() {
       const user = authUserRef.current;
       if (!ws || !user) return;
       const nextStatus = item.status === 'completed' ? 'pending' : 'completed';
-      const updated = await supabaseRepo.updateItem(user.id, item, ws.categories, {
+      const optimisticItem: Item = {
+        ...item,
         status: nextStatus,
-      });
+        completedAt: nextStatus === 'completed' ? new Date().toISOString() : null,
+      };
       setWorkspace((prev) =>
         prev
-          ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+          ? { ...prev, items: prev.items.map((i) => (i.id === item.id ? optimisticItem : i)) }
           : prev,
       );
-      if (nextStatus === 'completed') {
-        const recurringAdvanced = updated.status === 'pending' && updated.dueAt !== item.dueAt;
+      try {
+        const updated = await supabaseRepo.updateItem(user.id, item, ws.categories, {
+          status: nextStatus,
+        });
+        setWorkspace((prev) =>
+          prev
+            ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+            : prev,
+        );
+        if (nextStatus === 'completed') {
+          const recurringAdvanced = updated.status === 'pending' && updated.dueAt !== item.dueAt;
+          showToast(
+            recurringAdvanced ? 'Completed & scheduled next ✓' : 'Completed ✓',
+            updated.title,
+          );
+        }
+      } catch (err: unknown) {
+        // Rollback optimistic update on failure
+        setWorkspace((prev) =>
+          prev
+            ? { ...prev, items: prev.items.map((i) => (i.id === item.id ? item : i)) }
+            : prev,
+        );
         showToast(
-          recurringAdvanced ? 'Completed & scheduled next ✓' : 'Completed ✓',
-          updated.title,
+          'Could not update item',
+          err instanceof Error ? err.message : 'Please try again.',
         );
       }
     },
     [showToast],
   );
 
-  const handleToggleFavourite = useCallback(async (item: Item) => {
-    const ws = workspaceRef.current;
-    const user = authUserRef.current;
-    if (!ws || !user) return;
-    const updated = await supabaseRepo.updateItem(user.id, item, ws.categories, {
-      isFavourite: !item.isFavourite,
-    });
-    setWorkspace((prev) =>
-      prev
-        ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
-        : prev,
-    );
-  }, []);
+  const handleToggleFavourite = useCallback(
+    async (item: Item) => {
+      const ws = workspaceRef.current;
+      const user = authUserRef.current;
+      if (!ws || !user) return;
+      const nextFav = !item.isFavourite;
+      setWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((i) =>
+                i.id === item.id ? { ...i, isFavourite: nextFav } : i,
+              ),
+            }
+          : prev,
+      );
+      try {
+        const updated = await supabaseRepo.updateItem(user.id, item, ws.categories, {
+          isFavourite: nextFav,
+        });
+        setWorkspace((prev) =>
+          prev
+            ? { ...prev, items: prev.items.map((i) => (i.id === updated.id ? updated : i)) }
+            : prev,
+        );
+      } catch (err: unknown) {
+        setWorkspace((prev) =>
+          prev
+            ? { ...prev, items: prev.items.map((i) => (i.id === item.id ? item : i)) }
+            : prev,
+        );
+        showToast(
+          'Could not update favourite',
+          err instanceof Error ? err.message : 'Please try again.',
+        );
+      }
+    },
+    [showToast],
+  );
 
   const handleDeleteItem = useCallback(
     async (item: Item) => {
+      const ws = workspaceRef.current;
       const user = authUserRef.current;
-      if (!user) return;
-      await supabaseRepo.deleteItem(user.id, item.id);
+      if (!ws || !user) return;
+      const removedReminders = ws.reminders.filter((r) => r.itemId === item.id);
+      const originalIndex = ws.items.findIndex((i) => i.id === item.id);
       setWorkspace((prev) =>
         prev
           ? {
@@ -635,6 +686,27 @@ export default function App() {
           : prev,
       );
       showToast('Deleted', item.title);
+      try {
+        await supabaseRepo.deleteItem(user.id, item.id);
+      } catch (err: unknown) {
+        // Restore deleted item and reminders if backend delete failed
+        setWorkspace((prev) => {
+          if (!prev) return prev;
+          if (prev.items.some((i) => i.id === item.id)) return prev;
+          const nextItems = [...prev.items];
+          const insertAt = originalIndex >= 0 && originalIndex <= nextItems.length ? originalIndex : 0;
+          nextItems.splice(insertAt, 0, item);
+          return {
+            ...prev,
+            items: nextItems,
+            reminders: [...prev.reminders, ...removedReminders],
+          };
+        });
+        showToast(
+          'Could not delete item',
+          err instanceof Error ? err.message : 'Item was restored.',
+        );
+      }
     },
     [showToast],
   );
@@ -1276,16 +1348,55 @@ export default function App() {
       if (!user || !ws) return;
       const todayYmd = getTodayYmd(ws.profile.timezone || 'Asia/Kolkata');
       const existing = habitLogs.find((l) => l.habitId === habitId && l.loggedDate === todayYmd);
-      const res = await assistantRepo.toggleHabitLog(user.id, habitId, todayYmd, existing);
-      if (res.added) {
-        setHabitLogs((prev) => [res.added!, ...prev]);
-        const habit = habits.find((h) => h.id === habitId);
-        if (habit) showToast('Checked in ✓', habit.name);
-      } else if (res.removedLogId) {
-        setHabitLogs((prev) => prev.filter((l) => l.id !== res.removedLogId));
+      const tempId = `optimistic-${habitId}-${todayYmd}`;
+      if (existing) {
+        setHabitLogs((prev) => prev.filter((l) => l.id !== existing.id));
+      } else {
+        const optimisticLog: HabitLog = {
+          id: tempId,
+          userId: user.id,
+          habitId,
+          loggedDate: todayYmd,
+          createdAt: new Date().toISOString(),
+        };
+        setHabitLogs((prev) => [optimisticLog, ...prev]);
+      }
+
+      try {
+        const res = await assistantRepo.toggleHabitLog(user.id, habitId, todayYmd, existing);
+        if (res.added) {
+          setHabitLogs((prev) => [res.added!, ...prev.filter((l) => l.id !== tempId && l.id !== res.added!.id)]);
+          const habit = habits.find((h) => h.id === habitId);
+          if (habit) showToast('Checked in ✓', habit.name);
+        } else if (res.removedLogId) {
+          setHabitLogs((prev) => prev.filter((l) => l.id !== res.removedLogId));
+        }
+      } catch (err: unknown) {
+        // Rollback optimistic habit log toggle
+        if (existing) {
+          setHabitLogs((prev) => (prev.some((l) => l.id === existing.id) ? prev : [existing, ...prev]));
+        } else {
+          setHabitLogs((prev) => prev.filter((l) => l.id !== tempId));
+        }
+        showToast(
+          'Could not update habit',
+          err instanceof Error ? err.message : 'Please try again.',
+        );
       }
     },
     [habitLogs, habits, showToast],
+  );
+
+  const handleOpenVoiceQuickAdd = useCallback(() => openQuickAdd({ voice: true }), [openQuickAdd]);
+  const handleOpenDefaultQuickAdd = useCallback(() => openQuickAdd(), [openQuickAdd]);
+  const handleOpenLibraryTab = useCallback(() => navigateToTab('library'), [navigateToTab]);
+  const handleOpenInsightsTab = useCallback(() => {
+    setInsightsSection('productivity');
+    navigateToTab('insights');
+  }, [navigateToTab]);
+  const handleOpenAiRecommendationsTab = useCallback(
+    () => openAiAssistant('recommendations'),
+    [openAiAssistant],
   );
 
   const screenFallback = (
@@ -1352,10 +1463,36 @@ export default function App() {
     );
   }
 
+  const contentSkeleton = (
+    <div className="space-y-6 animate-pulse" aria-busy="true" aria-label="Loading view">
+      <div className="space-y-2.5">
+        <div className="h-3.5 w-32 rounded-full bg-surface" />
+        <div className="h-8 w-56 rounded-xl bg-surface" />
+      </div>
+      <div className="h-14 w-full rounded-2xl bg-surface border border-edge" />
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7 space-y-3">
+          <div className="h-20 rounded-2xl bg-surface border border-edge" />
+          <div className="h-20 rounded-2xl bg-surface border border-edge" />
+          <div className="h-20 rounded-2xl bg-surface border border-edge" />
+        </div>
+        <div className="lg:col-span-5 space-y-3">
+          <div className="h-24 rounded-2xl bg-surface border border-edge" />
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="h-16 rounded-2xl bg-surface border border-edge" />
+            <div className="h-16 rounded-2xl bg-surface border border-edge" />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
   if (!workspace) {
     return (
-      <div className="min-h-screen bg-canvas flex items-center justify-center">
-        <p className="text-xs text-ink-muted">Syncing Supabase workspace…</p>
+      <div className="min-h-screen bg-canvas text-ink flex flex-col lg:pl-60">
+        <div className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 pt-8 pb-24">
+          {contentSkeleton}
+        </div>
       </div>
     );
   }
@@ -1370,13 +1507,10 @@ export default function App() {
         email={workspace.profile.email}
         avatarUrl={workspace.profile.avatarUrl}
         pendingRecommendationsCount={pendingRecommendations.length}
-        onSelectTab={(tab) => navigateToTab(tab)}
-        onOpenInsights={() => {
-          setInsightsSection('productivity');
-          navigateToTab('insights');
-        }}
+        onSelectTab={navigateToTab}
+        onOpenInsights={handleOpenInsightsTab}
         onOpenSettings={() => navigateToTab('settings')}
-        onOpenQuickAdd={() => openQuickAdd()}
+        onOpenQuickAdd={handleOpenDefaultQuickAdd}
         onGoHome={() => navigateToTab('home')}
       />
 
@@ -1394,7 +1528,7 @@ export default function App() {
       <OfflineIndicator />
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-10 pt-6 lg:pt-8 pb-32 lg:pb-12">
-        <Suspense fallback={<div className="min-h-[35vh] flex items-center justify-center text-xs text-ink-muted">Loading…</div>}>
+        <Suspense fallback={contentSkeleton}>
         {activeTab === 'home' && (
           <HomeDashboard
             profile={workspace.profile}
@@ -1404,20 +1538,17 @@ export default function App() {
             topRecommendation={pendingRecommendations[0] ?? null}
             pendingRecommendationsCount={pendingRecommendations.length}
             onQuickTextCapture={handleHomeQuickCapture}
-            onOpenVoice={() => openQuickAdd({ voice: true })}
-            onOpenQuickAdd={(opts) => openQuickAdd(opts)}
-            onOpenCategory={(catId) => handleSelectCategory(catId)}
+            onOpenVoice={handleOpenVoiceQuickAdd}
+            onOpenQuickAdd={openQuickAdd}
+            onOpenCategory={handleSelectCategory}
             onToggleComplete={handleToggleComplete}
             onToggleFavourite={handleToggleFavourite}
             onEditItem={openEditItem}
             onDeleteItem={handleDeleteItem}
             onSnooze={handleSnooze}
-            onOpenLibrary={() => navigateToTab('library')}
-            onOpenInsights={() => {
-              setInsightsSection('productivity');
-              navigateToTab('insights');
-            }}
-            onOpenAiRecommendations={() => openAiAssistant('recommendations')}
+            onOpenLibrary={handleOpenLibraryTab}
+            onOpenInsights={handleOpenInsightsTab}
+            onOpenAiRecommendations={handleOpenAiRecommendationsTab}
           />
         )}
 
@@ -1521,8 +1652,8 @@ export default function App() {
 
       <BottomNav
         activeTab={activeTab}
-        onSelectTab={(tab) => navigateToTab(tab)}
-        onOpenQuickAdd={() => openQuickAdd()}
+        onSelectTab={navigateToTab}
+        onOpenQuickAdd={handleOpenDefaultQuickAdd}
       />
 
       {quickAddOpen && (

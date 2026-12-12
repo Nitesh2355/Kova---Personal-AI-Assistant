@@ -1,8 +1,10 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   ActiveAiProviderId,
+  AiExecutionMeta,
   AiFallbackEntry,
+  AiKeyErrorCategory,
   AiKeyStatus,
   AiProviderManagerState,
   AiProviderSettings,
@@ -14,7 +16,9 @@ import {
   getLegacyGeminiApiKey,
   type AiExecutionResult,
   type AiExecutionRunner,
+  type AiFailureCategory,
   type AiGenerateTextRequest,
+  type AiProviderTestOutput,
   type AiRouteCandidate,
   type AiTranscribeAudioRequest,
   type FallbackAttemptOutcome,
@@ -31,6 +35,7 @@ import {
   DEFAULT_GEMINI_TEXT_MODEL,
   DEFAULT_GEMINI_TRANSCRIBE_MODEL,
   estimateRequestCostUsd,
+  getCatalogModels,
   getDefaultAudioModelForProvider,
   getDefaultTextModelForProvider,
   validateModelCapability,
@@ -48,8 +53,13 @@ interface KeyRow {
   enabled: boolean;
   status: AiKeyStatus;
   last_tested_at: string | null;
+  last_test_valid?: boolean | null;
+  last_test_message?: string | null;
   last_used_at: string | null;
   last_error: string | null;
+  last_error_at?: string | null;
+  last_error_category?: string | null;
+  cooldown_until?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -85,10 +95,135 @@ interface UsageRow {
   updated_at: string;
 }
 
+interface RuntimeKeyHealth {
+  status?: AiKeyStatus;
+  lastTestedAt?: string | null;
+  lastTestValid?: boolean | null;
+  lastTestMessage?: string | null;
+  lastUsedAt?: string | null;
+  lastError?: string | null;
+  lastErrorAt?: string | null;
+  lastErrorCategory?: AiKeyErrorCategory | null;
+  cooldownUntil?: string | null;
+  updatedAtMs: number;
+}
+
 const MAX_KEYS_PER_USER = 20;
 const MAX_FALLBACK_ENTRIES = 6;
-const SAFE_KEY_COLUMNS =
+const CORE_KEY_COLUMNS =
   'id, user_id, provider, label, masked_key, enabled, status, last_tested_at, last_used_at, last_error, created_at, updated_at';
+const EXTENDED_KEY_COLUMNS =
+  'id, user_id, provider, label, masked_key, enabled, status, last_tested_at, last_test_valid, last_test_message, last_used_at, last_error, last_error_at, last_error_category, cooldown_until, created_at, updated_at';
+
+/**
+ * Process-local runtime health & cooldown cache.
+ * - Immediately prevents hammering exhausted quotas or unavailable keys on warm instances.
+ * - Also preserves rich health metadata seamlessly if a deployment has not yet run the
+ *   optional ALTER TABLE columns in supabase/schema.sql.
+ */
+const runtimeKeyHealthCache = new Map<string, RuntimeKeyHealth>();
+let extendedSchemaAvailable: boolean | null = null;
+
+function isSchemaMismatchError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42703' || // PostgreSQL undefined_column
+    error.code === '23514' || // PostgreSQL check_violation (old status enum)
+    error.code === 'PGRST204' || // PostgREST column not found in schema cache
+    Boolean(error.message?.includes('does not exist')) ||
+    Boolean(error.message?.includes('Could not find the')) ||
+    Boolean(error.message?.includes('ai_provider_keys_status_check'))
+  );
+}
+
+function toLegacyCompatibleStatus(status: AiKeyStatus): AiKeyStatus {
+  if (status === 'temporarily_unavailable' || status === 'model_error') {
+    return 'error';
+  }
+  return status;
+}
+
+function asKeyErrorCategory(raw: unknown): AiKeyErrorCategory | null {
+  switch (raw) {
+    case 'auth_invalid':
+    case 'quota_exhausted':
+    case 'rate_limited':
+    case 'timeout':
+    case 'outage':
+    case 'model_not_found':
+    case 'model_access':
+    case 'bad_request':
+    case 'internal':
+      return raw;
+    default:
+      return null;
+  }
+}
+
+function failureCategoryToErrorCategory(cat?: AiFailureCategory): AiKeyErrorCategory | null {
+  if (!cat || cat === 'not_configured') return null;
+  return cat;
+}
+
+function inferStatusAndCategoryFromLegacyRow(row: KeyRow): {
+  status: AiKeyStatus;
+  category: AiKeyErrorCategory | null;
+} {
+  const errLower = (row.last_error || '').toLowerCase();
+  if (row.status === 'error') {
+    if (errLower.includes('quota') || errLower.includes('billing') || errLower.includes('credit')) {
+      return { status: 'quota_exceeded', category: 'quota_exhausted' };
+    }
+    if (errLower.includes('rate limit')) {
+      return { status: 'rate_limited', category: 'rate_limited' };
+    }
+    if (errLower.includes('timed out') || errLower.includes('timeout')) {
+      return { status: 'temporarily_unavailable', category: 'timeout' };
+    }
+    if (
+      errLower.includes('temporarily unavailable') ||
+      errLower.includes('service or network') ||
+      errLower.includes('outage') ||
+      errLower.includes('network')
+    ) {
+      return { status: 'temporarily_unavailable', category: 'outage' };
+    }
+    if (errLower.includes('model') && (errLower.includes('not available') || errLower.includes('access'))) {
+      return { status: 'model_error', category: 'model_not_found' };
+    }
+  }
+  const category =
+    asKeyErrorCategory(row.last_error_category) ??
+    (row.status === 'invalid'
+      ? 'auth_invalid'
+      : row.status === 'quota_exceeded'
+        ? 'quota_exhausted'
+        : row.status === 'rate_limited'
+          ? 'rate_limited'
+          : row.status === 'temporarily_unavailable'
+            ? 'outage'
+            : row.status === 'model_error'
+              ? 'model_not_found'
+              : null);
+  return { status: row.status || 'connected', category };
+}
+
+export function clearRuntimeKeyHealth(keyId: string): void {
+  runtimeKeyHealthCache.delete(keyId);
+}
+
+export function setRuntimeKeyHealth(keyId: string, patch: Partial<RuntimeKeyHealth>): void {
+  const prev = runtimeKeyHealthCache.get(keyId);
+  runtimeKeyHealthCache.set(keyId, {
+    ...prev,
+    ...patch,
+    updatedAtMs: Date.now(),
+  });
+}
+
+export function getRuntimeKeyHealth(keyId: string): RuntimeKeyHealth | undefined {
+  return runtimeKeyHealthCache.get(keyId);
+}
 
 export function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
@@ -108,17 +243,80 @@ function makeAad(userId: string, provider: ActiveAiProviderId): string {
   return `${userId}:${provider}`;
 }
 
-function mapMaskedKey(row: KeyRow): MaskedAiProviderKey {
+function parseActiveCooldownMs(iso: string | null | undefined, nowMs: number): number | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts) || ts <= nowMs) return null;
+  return ts;
+}
+
+function mapMaskedKey(row: KeyRow, nowMs = Date.now()): MaskedAiProviderKey {
+  const cached = runtimeKeyHealthCache.get(row.id);
+  const inferred = inferStatusAndCategoryFromLegacyRow(row);
+
+  // Use cached in-memory state when it is newer than DB or DB lacks extended columns
+  const rowUpdatedMs = Date.parse(row.updated_at || '') || 0;
+  const useCachedStatus = Boolean(cached && cached.updatedAtMs >= rowUpdatedMs - 1000);
+
+  let effectiveStatus: AiKeyStatus = row.enabled
+    ? (useCachedStatus && cached?.status ? cached.status : inferred.status)
+    : 'disabled';
+  const lastError =
+    useCachedStatus && cached?.lastError !== undefined ? cached.lastError : (row.last_error ?? null);
+  const lastErrorAt =
+    useCachedStatus && cached?.lastErrorAt !== undefined
+      ? cached.lastErrorAt
+      : (row.last_error_at ?? null);
+  const lastErrorCategory =
+    useCachedStatus && cached?.lastErrorCategory !== undefined
+      ? cached.lastErrorCategory
+      : inferred.category;
+  const rawCooldown =
+    useCachedStatus && cached?.cooldownUntil !== undefined
+      ? cached.cooldownUntil
+      : (row.cooldown_until ?? null);
+
+  const activeCooldownMs = parseActiveCooldownMs(rawCooldown, nowMs);
+  const cooldownUntil = activeCooldownMs ? new Date(activeCooldownMs).toISOString() : null;
+
+  // If a transient rate-limit or outage cooldown has elapsed and the key was not permanently invalid,
+  // don't keep flagging it as actively down (still preserve historical lastError & timestamp).
+  if (
+    row.enabled &&
+    !activeCooldownMs &&
+    rawCooldown &&
+    (effectiveStatus === 'rate_limited' || effectiveStatus === 'temporarily_unavailable')
+  ) {
+    effectiveStatus = 'connected';
+  }
+
   return {
     id: row.id,
     provider: asActiveProvider(row.provider),
     label: row.label,
     maskedKey: row.masked_key,
     enabled: Boolean(row.enabled),
-    status: row.enabled ? row.status || 'connected' : 'disabled',
-    lastTestedAt: row.last_tested_at ?? null,
-    lastUsedAt: row.last_used_at ?? null,
-    lastError: row.last_error ?? null,
+    status: effectiveStatus,
+    lastTestedAt:
+      useCachedStatus && cached?.lastTestedAt !== undefined
+        ? cached.lastTestedAt
+        : (row.last_tested_at ?? null),
+    lastTestValid:
+      useCachedStatus && cached?.lastTestValid !== undefined
+        ? cached.lastTestValid
+        : (row.last_test_valid ?? null),
+    lastTestMessage:
+      useCachedStatus && cached?.lastTestMessage !== undefined
+        ? cached.lastTestMessage
+        : (row.last_test_message ?? null),
+    lastUsedAt:
+      useCachedStatus && cached?.lastUsedAt !== undefined
+        ? cached.lastUsedAt
+        : (row.last_used_at ?? null),
+    lastError,
+    lastErrorAt,
+    lastErrorCategory,
+    cooldownUntil,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -210,16 +408,106 @@ function mapUsage(row: UsageRow): AiUsageRecord {
   };
 }
 
+async function selectUserKeyRows(
+  sb: SupabaseClient,
+  userId: string,
+  options?: { keyId?: string; onlyEnabled?: boolean; includeSecrets?: boolean; ascending?: boolean },
+): Promise<{ data: KeyRow[]; error: { code?: string; message?: string } | null }> {
+  const secretCols = options?.includeSecrets ? ', encrypted_key, iv, auth_tag' : '';
+  const tryExtended = extendedSchemaAvailable !== false;
+
+  const runQuery = async (cols: string) => {
+    let q = sb.from('ai_provider_keys').select(`${cols}${secretCols}`).eq('user_id', userId);
+    if (options?.keyId) q = q.eq('id', options.keyId);
+    if (options?.onlyEnabled) q = q.eq('enabled', true);
+    q = q.order('created_at', { ascending: options?.ascending ?? false });
+    return await q;
+  };
+
+  if (tryExtended) {
+    const extRes = await runQuery(EXTENDED_KEY_COLUMNS);
+    if (!extRes.error) {
+      extendedSchemaAvailable = true;
+      return { data: (extRes.data as unknown as KeyRow[]) || [], error: null };
+    }
+    if (isMissingTableError(extRes.error)) {
+      return { data: [], error: extRes.error };
+    }
+    if (isSchemaMismatchError(extRes.error)) {
+      extendedSchemaAvailable = false;
+    } else {
+      return { data: [], error: extRes.error };
+    }
+  }
+
+  const coreRes = await runQuery(CORE_KEY_COLUMNS);
+  return {
+    data: (coreRes.data as unknown as KeyRow[]) || [],
+    error: coreRes.error,
+  };
+}
+
+async function updateKeyRowSafely(
+  sb: SupabaseClient,
+  userId: string,
+  keyId: string,
+  fullPatch: Record<string, unknown>,
+  returnRow = false,
+): Promise<{ row: KeyRow | null; error: { code?: string; message?: string } | null }> {
+  const buildLegacyPatch = (): Record<string, unknown> => {
+    const legacy: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(fullPatch)) {
+      if (
+        k === 'last_test_valid' ||
+        k === 'last_test_message' ||
+        k === 'last_error_at' ||
+        k === 'last_error_category' ||
+        k === 'cooldown_until'
+      ) {
+        continue;
+      }
+      if (k === 'status' && typeof v === 'string') {
+        legacy[k] = toLegacyCompatibleStatus(v as AiKeyStatus);
+      } else {
+        legacy[k] = v;
+      }
+    }
+    return legacy;
+  };
+
+  const tryExtended = extendedSchemaAvailable !== false;
+  if (tryExtended) {
+    const q = sb.from('ai_provider_keys').update(fullPatch).eq('id', keyId).eq('user_id', userId);
+    const res = returnRow ? await q.select(EXTENDED_KEY_COLUMNS).single() : await q;
+    if (!res.error) {
+      extendedSchemaAvailable = true;
+      return { row: returnRow ? (res.data as unknown as KeyRow) : null, error: null };
+    }
+    if (isSchemaMismatchError(res.error)) {
+      extendedSchemaAvailable = false;
+    } else {
+      return { row: null, error: res.error };
+    }
+  }
+
+  const legacyPatch = buildLegacyPatch();
+  if (Object.keys(legacyPatch).length === 0) {
+    if (!returnRow) return { row: null, error: null };
+    const existing = await selectUserKeyRows(sb, userId, { keyId });
+    return { row: existing.data[0] ?? null, error: existing.error };
+  }
+
+  const q = sb.from('ai_provider_keys').update(legacyPatch).eq('id', keyId).eq('user_id', userId);
+  const res = returnRow ? await q.select(CORE_KEY_COLUMNS).single() : await q;
+  return { row: returnRow ? (res.data as unknown as KeyRow) : null, error: res.error };
+}
+
 export async function getManagerState(
   sb: SupabaseClient,
   userId: string,
 ): Promise<AiProviderManagerState> {
   const [keysRes, settingsRes, usageRes] = await Promise.all([
-    sb
-      .from('ai_provider_keys')
-      .select(SAFE_KEY_COLUMNS)
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false }),
+    selectUserKeyRows(sb, userId, { ascending: false }),
     sb.from('ai_provider_settings').select('*').eq('user_id', userId).maybeSingle(),
     sb
       .from('ai_usage_stats')
@@ -228,6 +516,11 @@ export async function getManagerState(
       .order('updated_at', { ascending: false })
       .limit(40),
   ]);
+
+  const catalogModels = {
+    gemini: getCatalogModels('gemini'),
+    openai: getCatalogModels('openai'),
+  };
 
   if (
     isMissingTableError(keysRes.error) ||
@@ -238,6 +531,7 @@ export async function getManagerState(
       keys: [],
       settings: getDefaultProviderSettings(),
       usage: [],
+      catalogModels,
       encryptionConfigured: isEncryptionConfigured(),
       legacyGeminiConfigured: Boolean(getLegacyGeminiApiKey()),
       tablesReady: false,
@@ -251,9 +545,10 @@ export async function getManagerState(
   if (usageRes.error) throw new Error(usageRes.error.message || 'Could not load AI usage stats.');
 
   return {
-    keys: ((keysRes.data as KeyRow[]) || []).map(mapMaskedKey),
+    keys: keysRes.data.map((row) => mapMaskedKey(row)),
     settings: mapSettings((settingsRes.data as SettingsRow | null) ?? null),
     usage: ((usageRes.data as UsageRow[]) || []).map(mapUsage),
+    catalogModels,
     encryptionConfigured: isEncryptionConfigured(),
     legacyGeminiConfigured: Boolean(getLegacyGeminiApiKey()),
     tablesReady: true,
@@ -269,6 +564,8 @@ export async function createEncryptedKey(
     apiKey: string;
     status?: AiKeyStatus;
     lastTestedAt?: string | null;
+    lastTestValid?: boolean | null;
+    lastTestMessage?: string | null;
     lastError?: string | null;
   },
 ): Promise<MaskedAiProviderKey> {
@@ -292,30 +589,71 @@ export async function createEncryptedKey(
 
   const encrypted = encryptApiKey(params.apiKey, makeAad(userId, params.provider));
   const maskedKey = maskApiKey(params.apiKey);
+  const status = params.status ?? 'connected';
+  const sanitizedError = params.lastError ? sanitizeSecretText(params.lastError) : null;
+  const sanitizedTestMsg = params.lastTestMessage ? sanitizeSecretText(params.lastTestMessage) : null;
 
-  const { data, error } = await sb
-    .from('ai_provider_keys')
-    .insert({
-      user_id: userId,
-      provider: params.provider,
-      label: params.label.trim().slice(0, 64),
-      masked_key: maskedKey,
-      encrypted_key: encrypted.encryptedKey,
-      iv: encrypted.iv,
-      auth_tag: encrypted.authTag,
-      enabled: true,
-      status: params.status ?? 'connected',
-      last_tested_at: params.lastTestedAt ?? null,
-      last_error: params.lastError ? sanitizeSecretText(params.lastError) : null,
-    })
-    .select(SAFE_KEY_COLUMNS)
-    .single();
+  const corePayload = {
+    user_id: userId,
+    provider: params.provider,
+    label: params.label.trim().slice(0, 64),
+    masked_key: maskedKey,
+    encrypted_key: encrypted.encryptedKey,
+    iv: encrypted.iv,
+    auth_tag: encrypted.authTag,
+    enabled: true,
+    status: toLegacyCompatibleStatus(status),
+    last_tested_at: params.lastTestedAt ?? null,
+    last_error: sanitizedError,
+  };
 
-  if (error || !data) {
-    throw new Error(error?.message || 'Could not save encrypted API key.');
+  let createdRow: KeyRow | null = null;
+  if (extendedSchemaAvailable !== false) {
+    const extRes = await sb
+      .from('ai_provider_keys')
+      .insert({
+        ...corePayload,
+        status,
+        last_test_valid: params.lastTestValid ?? null,
+        last_test_message: sanitizedTestMsg,
+      })
+      .select(EXTENDED_KEY_COLUMNS)
+      .single();
+
+    if (!extRes.error && extRes.data) {
+      extendedSchemaAvailable = true;
+      createdRow = extRes.data as unknown as KeyRow;
+    } else if (isSchemaMismatchError(extRes.error)) {
+      extendedSchemaAvailable = false;
+    } else {
+      throw new Error(extRes.error?.message || 'Could not save encrypted API key.');
+    }
   }
 
-  return mapMaskedKey(data as KeyRow);
+  if (!createdRow) {
+    const coreRes = await sb
+      .from('ai_provider_keys')
+      .insert(corePayload)
+      .select(CORE_KEY_COLUMNS)
+      .single();
+    if (coreRes.error || !coreRes.data) {
+      throw new Error(coreRes.error?.message || 'Could not save encrypted API key.');
+    }
+    createdRow = coreRes.data as unknown as KeyRow;
+  }
+
+  setRuntimeKeyHealth(createdRow.id, {
+    status,
+    lastTestedAt: params.lastTestedAt ?? null,
+    lastTestValid: params.lastTestValid ?? null,
+    lastTestMessage: sanitizedTestMsg,
+    lastError: sanitizedError,
+    lastErrorAt: sanitizedError ? new Date().toISOString() : null,
+    lastErrorCategory: null,
+    cooldownUntil: null,
+  });
+
+  return mapMaskedKey(createdRow);
 }
 
 export async function updateEncryptedKey(
@@ -328,21 +666,22 @@ export async function updateEncryptedKey(
     enabled?: boolean;
     status?: AiKeyStatus;
     lastTestedAt?: string | null;
+    lastTestValid?: boolean | null;
+    lastTestMessage?: string | null;
     lastError?: string | null;
+    lastErrorAt?: string | null;
+    lastErrorCategory?: AiKeyErrorCategory | null;
+    cooldownUntil?: string | null;
   },
 ): Promise<MaskedAiProviderKey> {
-  const { data: existing, error: fetchErr } = await sb
-    .from('ai_provider_keys')
-    .select(SAFE_KEY_COLUMNS)
-    .eq('id', keyId)
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  if (fetchErr) throw new Error(fetchErr.message || 'Could not load API key.');
+  const existingRes = await selectUserKeyRows(sb, userId, { keyId });
+  if (existingRes.error) throw new Error(existingRes.error.message || 'Could not load API key.');
+  const existing = existingRes.data[0];
   if (!existing) throw new Error('API key not found.');
 
-  const provider = asActiveProvider((existing as KeyRow).provider);
+  const provider = asActiveProvider(existing.provider);
   const dbPatch: Record<string, unknown> = {};
+  const cachePatch: Partial<RuntimeKeyHealth> = {};
 
   if (patch.label !== undefined) {
     const clean = patch.label.trim().slice(0, 64);
@@ -356,42 +695,152 @@ export async function updateEncryptedKey(
     dbPatch.encrypted_key = encrypted.encryptedKey;
     dbPatch.iv = encrypted.iv;
     dbPatch.auth_tag = encrypted.authTag;
+    // Rotating the key resets any prior quota/cooldown/runtime failure state
+    dbPatch.cooldown_until = null;
+    dbPatch.last_error_category = null;
+    dbPatch.last_error_at = null;
+    cachePatch.cooldownUntil = null;
+    cachePatch.lastErrorCategory = null;
+    cachePatch.lastErrorAt = null;
   }
 
   if (patch.enabled !== undefined) {
     dbPatch.enabled = Boolean(patch.enabled);
     if (!patch.enabled) {
       dbPatch.status = 'disabled';
-    } else if (patch.status === undefined && (existing as KeyRow).status === 'disabled') {
+      dbPatch.cooldown_until = null;
+      cachePatch.status = 'disabled';
+      cachePatch.cooldownUntil = null;
+    } else if (patch.status === undefined && existing.status === 'disabled') {
       dbPatch.status = 'connected';
+      dbPatch.cooldown_until = null;
+      cachePatch.status = 'connected';
+      cachePatch.cooldownUntil = null;
     }
   }
 
   if (patch.status !== undefined) {
     dbPatch.status = patch.status;
+    cachePatch.status = patch.status;
   }
 
   if (patch.lastTestedAt !== undefined) {
     dbPatch.last_tested_at = patch.lastTestedAt;
+    cachePatch.lastTestedAt = patch.lastTestedAt;
+  }
+
+  if (patch.lastTestValid !== undefined) {
+    dbPatch.last_test_valid = patch.lastTestValid;
+    cachePatch.lastTestValid = patch.lastTestValid;
+  }
+
+  if (patch.lastTestMessage !== undefined) {
+    const cleanMsg = patch.lastTestMessage ? sanitizeSecretText(patch.lastTestMessage) : null;
+    dbPatch.last_test_message = cleanMsg;
+    cachePatch.lastTestMessage = cleanMsg;
   }
 
   if (patch.lastError !== undefined) {
-    dbPatch.last_error = patch.lastError ? sanitizeSecretText(patch.lastError) : null;
+    const cleanErr = patch.lastError ? sanitizeSecretText(patch.lastError) : null;
+    dbPatch.last_error = cleanErr;
+    cachePatch.lastError = cleanErr;
   }
 
-  const { data, error } = await sb
-    .from('ai_provider_keys')
-    .update(dbPatch)
-    .eq('id', keyId)
-    .eq('user_id', userId)
-    .select(SAFE_KEY_COLUMNS)
-    .single();
+  if (patch.lastErrorAt !== undefined) {
+    dbPatch.last_error_at = patch.lastErrorAt;
+    cachePatch.lastErrorAt = patch.lastErrorAt;
+  }
 
-  if (error || !data) {
+  if (patch.lastErrorCategory !== undefined) {
+    dbPatch.last_error_category = patch.lastErrorCategory;
+    cachePatch.lastErrorCategory = patch.lastErrorCategory;
+  }
+
+  if (patch.cooldownUntil !== undefined) {
+    dbPatch.cooldown_until = patch.cooldownUntil;
+    cachePatch.cooldownUntil = patch.cooldownUntil;
+  }
+
+  const { row, error } = await updateKeyRowSafely(sb, userId, keyId, dbPatch, true);
+  if (error || !row) {
     throw new Error(error?.message || 'Could not update API key.');
   }
 
-  return mapMaskedKey(data as KeyRow);
+  if (Object.keys(cachePatch).length > 0) {
+    setRuntimeKeyHealth(keyId, cachePatch);
+  }
+
+  return mapMaskedKey(row);
+}
+
+/**
+ * Records a manual connection test result separately from runtime inference failures.
+ * Critical rule: a metadata-only test (GET /models) does NOT prove billing quota is available,
+ * so if the key previously hit quota exhaustion on a real request, preserve that quota warning
+ * while still recording the successful authentication check.
+ */
+export async function recordManualKeyTestResult(
+  sb: SupabaseClient,
+  userId: string,
+  keyId: string,
+  test: AiProviderTestOutput,
+): Promise<MaskedAiProviderKey> {
+  const existingRes = await selectUserKeyRows(sb, userId, { keyId });
+  if (existingRes.error) throw new Error(existingRes.error.message || 'Could not load API key.');
+  const existing = existingRes.data[0];
+  if (!existing) throw new Error('API key not found.');
+
+  const mappedExisting = mapMaskedKey(existing);
+  const nowIso = test.testedAt || new Date().toISOString();
+
+  if (test.valid) {
+    const hasUnverifiedQuotaWarning =
+      mappedExisting.status === 'quota_exceeded' && !test.checksBillingQuota;
+
+    if (hasUnverifiedQuotaWarning) {
+      // Keep the runtime quota status intact so users aren't misled by GET /models returning 200.
+      // Clear cooldown ONLY if user is testing after fixing billing - wait: allow one fresh try
+      // by shortening any remaining cooldown, while keeping the honest warning visible until a real request succeeds.
+      return updateEncryptedKey(sb, userId, keyId, {
+        lastTestedAt: nowIso,
+        lastTestValid: true,
+        lastTestMessage: test.message,
+        cooldownUntil: null,
+      });
+    }
+
+    return updateEncryptedKey(sb, userId, keyId, {
+      status: mappedExisting.enabled ? 'connected' : 'disabled',
+      lastTestedAt: nowIso,
+      lastTestValid: true,
+      lastTestMessage: test.message,
+      lastError: null,
+      lastErrorAt: null,
+      lastErrorCategory: null,
+      cooldownUntil: null,
+    });
+  }
+
+  const errCategory: AiKeyErrorCategory =
+    test.status === 'invalid'
+      ? 'auth_invalid'
+      : test.status === 'quota_exceeded'
+        ? 'quota_exhausted'
+        : test.status === 'rate_limited'
+          ? 'rate_limited'
+          : test.status === 'model_error'
+            ? 'model_access'
+            : 'outage';
+
+  return updateEncryptedKey(sb, userId, keyId, {
+    status: mappedExisting.enabled ? test.status : 'disabled',
+    lastTestedAt: nowIso,
+    lastTestValid: false,
+    lastTestMessage: test.message,
+    lastError: test.message,
+    lastErrorAt: nowIso,
+    lastErrorCategory: errCategory,
+  });
 }
 
 export async function deleteEncryptedKey(
@@ -408,6 +857,8 @@ export async function deleteEncryptedKey(
   if (error) {
     throw new Error(error.message || 'Could not delete API key.');
   }
+
+  clearRuntimeKeyHealth(keyId);
 
   // Prune any references to the deleted key from fallback_chain
   const { data: settingsRow } = await sb
@@ -546,20 +997,80 @@ export async function saveUserProviderSettings(
   return mapSettings(data as SettingsRow);
 }
 
+export interface RoutableCandidateEntry {
+  candidate: AiRouteCandidate;
+  status: AiKeyStatus;
+  cooldownUntilMs: number | null;
+}
+
+/**
+ * Orders and deduplicates candidates in priority order while honoring active cooldowns:
+ * - Deduplicates by provider + key fingerprint + model so the same credentials+model are never tried twice.
+ * - Healthy candidates stay in exact user-configured priority order.
+ * - Keys with active quota_exhausted cooldown are skipped whenever healthier alternatives exist
+ *   (so exhausted quotas are never hammered repeatedly).
+ * - Temporarily rate-limited / unavailable keys in cooldown are demoted behind healthy alternatives.
+ * - Permanently invalid keys are skipped when healthy backups exist, or kept only if no other candidate exists.
+ */
+export function orderCandidatesWithCooldown(
+  entries: RoutableCandidateEntry[],
+  nowMs = Date.now(),
+): AiRouteCandidate[] {
+  const seen = new Set<string>();
+  const healthy: RoutableCandidateEntry[] = [];
+  const tempCooling: RoutableCandidateEntry[] = [];
+  const quotaCooling: RoutableCandidateEntry[] = [];
+  const invalidEntries: RoutableCandidateEntry[] = [];
+
+  for (const entry of entries) {
+    const keyFingerprint = createHash('sha256')
+      .update(entry.candidate.apiKey)
+      .digest('hex')
+      .slice(0, 16);
+    const sig = `${entry.candidate.provider}|${keyFingerprint}|${entry.candidate.model}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+
+    const isCooling = entry.cooldownUntilMs !== null && entry.cooldownUntilMs > nowMs;
+
+    if (entry.status === 'invalid') {
+      invalidEntries.push(entry);
+    } else if (isCooling && entry.status === 'quota_exceeded') {
+      quotaCooling.push(entry);
+    } else if (isCooling) {
+      tempCooling.push(entry);
+    } else {
+      healthy.push(entry);
+    }
+  }
+
+  tempCooling.sort((a, b) => (a.cooldownUntilMs ?? 0) - (b.cooldownUntilMs ?? 0));
+  quotaCooling.sort((a, b) => (a.cooldownUntilMs ?? 0) - (b.cooldownUntilMs ?? 0));
+
+  // Try healthy candidates in exact priority order, then brief temporary cooldowns if all healthy fail.
+  // Never re-hit an exhausted quota while healthy alternatives exist.
+  const activePool = [...healthy, ...tempCooling];
+  if (activePool.length > 0) {
+    return activePool.map((e) => e.candidate);
+  }
+
+  // If ALL configured keys are quota-cooling, allow the earliest one to attempt so the user gets
+  // an accurate live quota response (or recovers if billing was just topped up).
+  if (quotaCooling.length > 0) {
+    return [quotaCooling[0].candidate];
+  }
+
+  // Last resort: surface the invalid-key error cleanly rather than pretending no key exists.
+  return invalidEntries.slice(0, 1).map((e) => e.candidate);
+}
+
 async function resolveExecutionCandidates(
   sb: SupabaseClient,
   userId: string,
   mode: 'text' | 'audio',
 ): Promise<AiRouteCandidate[]> {
-  const candidates: AiRouteCandidate[] = [];
-  const dedup = new Set<string>();
-
-  const pushUnique = (cand: AiRouteCandidate) => {
-    const sig = `${cand.provider}|${cand.keyId ?? 'legacy'}|${cand.model}`;
-    if (dedup.has(sig)) return;
-    dedup.add(sig);
-    candidates.push(cand);
-  };
+  const rawEntries: RoutableCandidateEntry[] = [];
+  const nowMs = Date.now();
 
   let settings = getDefaultProviderSettings();
   let keyRows: KeyRow[] = [];
@@ -567,19 +1078,14 @@ async function resolveExecutionCandidates(
   try {
     const [settingsRes, keysRes] = await Promise.all([
       sb.from('ai_provider_settings').select('*').eq('user_id', userId).maybeSingle(),
-      sb
-        .from('ai_provider_keys')
-        .select('id, user_id, provider, label, masked_key, encrypted_key, iv, auth_tag, enabled, status')
-        .eq('user_id', userId)
-        .eq('enabled', true)
-        .order('created_at', { ascending: true }),
+      selectUserKeyRows(sb, userId, { onlyEnabled: true, includeSecrets: true, ascending: true }),
     ]);
 
     if (!isMissingTableError(settingsRes.error) && settingsRes.data) {
       settings = mapSettings(settingsRes.data as SettingsRow);
     }
-    if (!isMissingTableError(keysRes.error) && Array.isArray(keysRes.data)) {
-      keyRows = keysRes.data as KeyRow[];
+    if (!isMissingTableError(keysRes.error)) {
+      keyRows = keysRes.data;
     }
   } catch {
     // Fall back safely to legacy server Gemini during migration
@@ -590,14 +1096,22 @@ async function resolveExecutionCandidates(
       const exact = keyRows.find((k) => k.id === preferredKeyId && asActiveProvider(k.provider) === provider);
       if (exact) return exact;
     }
-    return keyRows.find((k) => asActiveProvider(k.provider) === provider) ?? null;
+    const providerRows = keyRows.filter((k) => asActiveProvider(k.provider) === provider);
+    if (providerRows.length === 0) return null;
+
+    // Prefer a healthy non-cooling key for this provider when Auto key selection is used
+    const healthyFirst = providerRows.find((k) => {
+      const mapped = mapMaskedKey(k, nowMs);
+      return mapped.status !== 'invalid' && mapped.status !== 'quota_exceeded' && !mapped.cooldownUntil;
+    });
+    return healthyFirst ?? providerRows[0];
   };
 
-  const tryDecryptCandidate = (
+  const tryDecryptEntry = (
     row: KeyRow | null,
     provider: ActiveAiProviderId,
     model: string,
-  ): AiRouteCandidate | null => {
+  ): RoutableCandidateEntry | null => {
     if (!row || !row.encrypted_key || !row.iv || !row.auth_tag) return null;
     if (!isEncryptionConfigured()) return null;
     try {
@@ -609,12 +1123,17 @@ async function resolveExecutionCandidates(
         },
         makeAad(userId, provider),
       );
+      const mapped = mapMaskedKey(row, nowMs);
       return {
-        provider,
-        model,
-        apiKey,
-        keyId: row.id,
-        label: row.label,
+        candidate: {
+          provider,
+          model,
+          apiKey,
+          keyId: row.id,
+          label: row.label,
+        },
+        status: mapped.status,
+        cooldownUntilMs: parseActiveCooldownMs(mapped.cooldownUntil, nowMs),
       };
     } catch {
       return null;
@@ -622,37 +1141,42 @@ async function resolveExecutionCandidates(
   };
 
   if (mode === 'text') {
-    // 1. Primary configured provider + model
+    // 1. Primary configured provider + capability-validated model
+    const primaryModel = validateModelCapability(settings.primaryProvider, settings.primaryModel, 'chat')
+      .valid
+      ? settings.primaryModel
+      : getDefaultTextModelForProvider(settings.primaryProvider);
     const primaryKeyRow = pickKeyRow(settings.primaryProvider, settings.primaryKeyId);
-    const primaryCand = tryDecryptCandidate(
-      primaryKeyRow,
-      settings.primaryProvider,
-      settings.primaryModel,
-    );
-    if (primaryCand) {
-      pushUnique(primaryCand);
+    const primaryEntry = tryDecryptEntry(primaryKeyRow, settings.primaryProvider, primaryModel);
+    if (primaryEntry) {
+      rawEntries.push(primaryEntry);
     }
 
     // 2. User-configured backup fallback chain in exact priority order
     for (const entry of settings.fallbackChain) {
       if (!entry.enabled) continue;
+      if (!validateModelCapability(entry.provider, entry.model, 'chat').valid) continue;
       const keyRow = pickKeyRow(entry.provider, entry.keyId);
-      const cand = tryDecryptCandidate(keyRow, entry.provider, entry.model);
-      if (cand) {
-        pushUnique(cand);
+      const resolved = tryDecryptEntry(keyRow, entry.provider, entry.model);
+      if (resolved) {
+        rawEntries.push(resolved);
       }
     }
 
-    // 3. Temporary legacy server GEMINI_API_KEY fallback during migration
+    // 3. Legacy server GEMINI_API_KEY fallback during migration
     const legacyKey = getLegacyGeminiApiKey();
-    if (legacyKey && (settings.allowLegacyFallback || candidates.length === 0)) {
-      pushUnique({
-        provider: 'gemini',
-        model: DEFAULT_GEMINI_TEXT_MODEL,
-        apiKey: legacyKey,
-        keyId: null,
-        label: 'Server Gemini (Legacy)',
-        isLegacyEnv: true,
+    if (legacyKey && (settings.allowLegacyFallback || rawEntries.length === 0)) {
+      rawEntries.push({
+        candidate: {
+          provider: 'gemini',
+          model: DEFAULT_GEMINI_TEXT_MODEL,
+          apiKey: legacyKey,
+          keyId: null,
+          label: 'Server Gemini (Legacy)',
+          isLegacyEnv: true,
+        },
+        status: 'connected',
+        cooldownUntilMs: null,
       });
     }
   } else {
@@ -662,38 +1186,42 @@ async function resolveExecutionCandidates(
       .valid
       ? settings.voiceModel
       : getDefaultAudioModelForProvider(settings.voiceProvider);
-    const primaryVoice = tryDecryptCandidate(voiceKeyRow, settings.voiceProvider, voiceModel);
+    const primaryVoice = tryDecryptEntry(voiceKeyRow, settings.voiceProvider, voiceModel);
     if (primaryVoice) {
-      pushUnique(primaryVoice);
+      rawEntries.push(primaryVoice);
     }
 
     // Secondary user key on the alternate audio-capable provider
     const altProvider: ActiveAiProviderId = settings.voiceProvider === 'gemini' ? 'openai' : 'gemini';
     const altKeyRow = pickKeyRow(altProvider, null);
-    const altVoice = tryDecryptCandidate(
+    const altVoice = tryDecryptEntry(
       altKeyRow,
       altProvider,
       getDefaultAudioModelForProvider(altProvider),
     );
     if (altVoice) {
-      pushUnique(altVoice);
+      rawEntries.push(altVoice);
     }
 
     // Temporary legacy server Gemini transcription fallback
     const legacyKey = getLegacyGeminiApiKey();
-    if (legacyKey && (settings.allowLegacyFallback || candidates.length === 0)) {
-      pushUnique({
-        provider: 'gemini',
-        model: DEFAULT_GEMINI_TRANSCRIBE_MODEL,
-        apiKey: legacyKey,
-        keyId: null,
-        label: 'Server Gemini Voice (Legacy)',
-        isLegacyEnv: true,
+    if (legacyKey && (settings.allowLegacyFallback || rawEntries.length === 0)) {
+      rawEntries.push({
+        candidate: {
+          provider: 'gemini',
+          model: DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+          apiKey: legacyKey,
+          keyId: null,
+          label: 'Server Gemini Voice (Legacy)',
+          isLegacyEnv: true,
+        },
+        status: 'connected',
+        cooldownUntilMs: null,
       });
     }
   }
 
-  return candidates;
+  return orderCandidatesWithCooldown(rawEntries, nowMs);
 }
 
 async function recordUsageAndKeyHealth(
@@ -701,27 +1229,54 @@ async function recordUsageAndKeyHealth(
   userId: string,
   outcome: FallbackAttemptOutcome,
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const { candidate, success, usage, error } = outcome;
 
-  // 1. Update key status/health if a user-managed key was used
+  // 1. Update key status/health & cooldown if a user-managed key was used.
+  // Never permanently disable a key on failure, and never overwrite lastTestedAt/lastTestValid.
   if (candidate.keyId) {
-    const keyPatch: Record<string, unknown> = success
-      ? {
-          status: 'connected',
-          last_used_at: nowIso,
-          last_error: null,
-        }
-      : {
-          ...(error?.keyStatusImpact ? { status: error.keyStatusImpact } : {}),
-          last_error: sanitizeSecretText(error?.userMessage || 'Provider request failed'),
-        };
+    if (success) {
+      setRuntimeKeyHealth(candidate.keyId, {
+        status: 'connected',
+        lastUsedAt: nowIso,
+        lastError: null,
+        lastErrorAt: null,
+        lastErrorCategory: null,
+        cooldownUntil: null,
+      });
 
-    await sb
-      .from('ai_provider_keys')
-      .update(keyPatch)
-      .eq('id', candidate.keyId)
-      .eq('user_id', userId);
+      await updateKeyRowSafely(sb, userId, candidate.keyId, {
+        status: 'connected',
+        last_used_at: nowIso,
+        last_error: null,
+        last_error_at: null,
+        last_error_category: null,
+        cooldown_until: null,
+      });
+    } else {
+      const nextStatus = error?.keyStatusImpact ?? undefined;
+      const cleanErr = sanitizeSecretText(error?.userMessage || 'Provider request failed');
+      const errCategory = failureCategoryToErrorCategory(error?.failureCategory);
+      const cooldownUntil =
+        error && error.cooldownMs > 0 ? new Date(nowMs + error.cooldownMs).toISOString() : null;
+
+      setRuntimeKeyHealth(candidate.keyId, {
+        ...(nextStatus ? { status: nextStatus } : {}),
+        lastError: cleanErr,
+        lastErrorAt: nowIso,
+        lastErrorCategory: errCategory,
+        cooldownUntil,
+      });
+
+      await updateKeyRowSafely(sb, userId, candidate.keyId, {
+        ...(nextStatus ? { status: nextStatus } : {}),
+        last_error: cleanErr,
+        last_error_at: nowIso,
+        last_error_category: errCategory,
+        cooldown_until: cooldownUntil,
+      });
+    }
   }
 
   // 2. Upsert compact per-user + provider + model usage aggregate
@@ -789,28 +1344,45 @@ async function recordUsageAndKeyHealth(
 /**
  * Creates a request-scoped AI runner for a verified user that:
  * 1. Resolves their configured primary provider/model + fallback chain (decrypting keys only in memory),
- * 2. Executes with automatic fallback on quota/rate-limit/timeout/outage errors,
- * 3. Records real usage/token/cost metrics and key health cleanly.
+ * 2. Honors active cooldowns so exhausted quotas are skipped while healthy backups exist,
+ * 3. Executes with automatic fallback on quota/rate-limit/timeout/outage/model errors,
+ * 4. Records real usage/token/cost metrics and restores key health cleanly on success,
+ * 5. Tracks the exact actual provider & model used so endpoints report accurate fallback metadata.
  */
 export function createUserAiRunner(sb: SupabaseClient, userId: string): AiExecutionRunner {
+  let lastExecution: AiExecutionMeta | null = null;
+
   return {
     async generateText(request: AiGenerateTextRequest): Promise<AiExecutionResult> {
       const candidates = await resolveExecutionCandidates(sb, userId, 'text');
-      return executeWithFallback({
+      const result = await executeWithFallback({
         candidates,
         mode: 'text',
         textRequest: request,
         onAttemptComplete: (outcome) => recordUsageAndKeyHealth(sb, userId, outcome),
       });
+      lastExecution = {
+        provider: result.provider,
+        model: result.model,
+        fallbackUsed: result.fallbackUsed,
+      };
+      return result;
     },
     async transcribeAudio(request: AiTranscribeAudioRequest): Promise<AiExecutionResult> {
       const candidates = await resolveExecutionCandidates(sb, userId, 'audio');
-      return executeWithFallback({
+      const result = await executeWithFallback({
         candidates,
         mode: 'audio',
         audioRequest: request,
         onAttemptComplete: (outcome) => recordUsageAndKeyHealth(sb, userId, outcome),
       });
+      lastExecution = {
+        provider: result.provider,
+        model: result.model,
+        fallbackUsed: result.fallbackUsed,
+      };
+      return result;
     },
+    getLastExecution: () => lastExecution,
   };
 }
