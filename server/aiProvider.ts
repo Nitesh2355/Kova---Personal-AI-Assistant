@@ -1,7 +1,10 @@
+import { lookup as dnsLookup } from 'dns/promises';
+import { isIP } from 'net';
 import { GoogleGenAI, ThinkingLevel, type Schema } from '@google/genai';
 import type { ActiveAiProviderId, AiKeyStatus, AiModelInfo } from '../src/shared/types.ts';
 import { sanitizeSecretText } from './crypto.ts';
 import {
+  DEFAULT_CUSTOM_TEXT_MODEL,
   DEFAULT_GEMINI_TEXT_MODEL,
   DEFAULT_GEMINI_TRANSCRIBE_MODEL,
   DEFAULT_OPENAI_TEXT_MODEL,
@@ -53,7 +56,7 @@ export interface AiProviderTestOutput {
   availableModels: AiModelInfo[];
 }
 
-export type AiErrorSource = 'request_validation' | 'supabase' | 'gemini' | 'openai' | 'server';
+export type AiErrorSource = 'request_validation' | 'supabase' | 'gemini' | 'openai' | 'custom' | 'server';
 
 export type AiFailureCategory =
   | 'auth_invalid'
@@ -171,6 +174,7 @@ export interface AiRouteCandidate {
   apiKey: string;
   keyId: string | null;
   label: string;
+  baseUrl?: string | null;
   isLegacyEnv?: boolean;
 }
 
@@ -184,9 +188,14 @@ export interface AiExecutionRunner {
   } | null;
 }
 
+export interface AiAdapterOptions {
+  baseUrl?: string | null;
+  defaultModel?: string | null;
+}
+
 /**
  * Provider-independent adapter contract.
- * Extensible for OpenRouter, Claude (Anthropic), and DeepSeek by adding new adapters.
+ * Supports Gemini, OpenAI, and any custom OpenAI-compatible HTTPS API provider.
  */
 export interface AiProviderAdapter {
   readonly id: ActiveAiProviderId;
@@ -194,14 +203,16 @@ export interface AiProviderAdapter {
     apiKey: string;
     model: string;
     request: AiGenerateTextRequest;
+    baseUrl?: string | null;
   }): Promise<{ text: string; usage: AiUsageMetadata }>;
   transcribeAudio(params: {
     apiKey: string;
     model: string;
     request: AiTranscribeAudioRequest;
+    baseUrl?: string | null;
   }): Promise<{ text: string; usage: AiUsageMetadata }>;
-  testKey(apiKey: string): Promise<AiProviderTestOutput>;
-  listModels(apiKey: string): Promise<AiModelInfo[]>;
+  testKey(apiKey: string, options?: AiAdapterOptions): Promise<AiProviderTestOutput>;
+  listModels(apiKey: string, options?: AiAdapterOptions): Promise<AiModelInfo[]>;
 }
 
 const PROVIDER_TIMEOUT_MS = 22_000;
@@ -1179,12 +1190,716 @@ export class OpenAiProviderAdapter implements AiProviderAdapter {
 }
 
 // =========================================================================
+// CUSTOM OPENAI-COMPATIBLE PROVIDER ADAPTER (STRICT OUTBOUND URL VALIDATION)
+// =========================================================================
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 private
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+  if (a === 192 && b === 0 && parts[2] === 0) return true;
+  if (a === 192 && b === 0 && parts[2] === 2) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark range
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const version = isIP(ip);
+  if (version === 4) {
+    return isPrivateOrReservedIpv4(ip);
+  }
+  if (version === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+    if (ip.startsWith('::ffff:')) {
+      const mapped = ip.slice(7);
+      if (isIP(mapped) === 4) return isPrivateOrReservedIpv4(mapped);
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2) {
+        const hi = Number.parseInt(hexParts[0], 16);
+        const lo = Number.parseInt(hexParts[1], 16);
+        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+          const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+          return isPrivateOrReservedIpv4(ipv4);
+        }
+      }
+      return true;
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+    const firstHextet = Number.parseInt(ip.split(':')[0] || '0', 16);
+    if (!Number.isNaN(firstHextet)) {
+      if ((firstHextet & 0xfe00) === 0xfc00) return true;
+      if ((firstHextet & 0xffc0) === 0xfe80) return true;
+      if ((firstHextet & 0xff00) === 0xff00) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Validates and normalizes a user-supplied custom OpenAI-compatible API Base URL.
+ * - Requires HTTPS and a public domain/IP (blocks localhost, private RFC1918, loopback,
+ *   cloud metadata IPs, credentials in URL, query strings, and fragments).
+ * - Normalizes trailing slashes and accidentally pasted `/chat/completions` or `/models` suffixes.
+ */
+export function validateAndNormalizeCustomBaseUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || trimmed.length > 300) {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Enter a valid HTTPS API Base URL (for example, https://openrouter.ai/api/v1).',
+      source: 'request_validation',
+      providerCode: 'INVALID_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Enter a valid HTTPS API Base URL (for example, https://openrouter.ai/api/v1).',
+      source: 'request_validation',
+      providerCode: 'INVALID_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Custom API Base URL must use HTTPS (https://...).',
+      source: 'request_validation',
+      providerCode: 'INSECURE_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Custom API Base URL must not include embedded credentials, query parameters, or fragments.',
+      source: 'request_validation',
+      providerCode: 'INVALID_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata' ||
+    hostname === 'metadata.google.internal' ||
+    (!isIP(hostname) && !hostname.includes('.'))
+  ) {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Custom API Base URL must point to a public HTTPS API endpoint.',
+      source: 'request_validation',
+      providerCode: 'RESTRICTED_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  if (isIP(hostname) && isPrivateOrReservedIp(hostname)) {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Private or local network IP addresses are not allowed for custom API URLs.',
+      source: 'request_validation',
+      providerCode: 'RESTRICTED_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  let pathname = parsed.pathname.replace(/\/+$/, '');
+  if (pathname.endsWith('/chat/completions')) {
+    pathname = pathname.slice(0, -'/chat/completions'.length);
+  } else if (pathname.endsWith('/models')) {
+    pathname = pathname.slice(0, -'/models'.length);
+  }
+
+  return `${parsed.origin}${pathname}`;
+}
+
+async function assertSafePublicHost(normalizedBaseUrl: string): Promise<void> {
+  const parsed = new URL(normalizedBaseUrl);
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (isIP(hostname)) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new AiServiceError({
+        statusCode: 400,
+        userMessage: 'Private or local network IP addresses are not allowed for custom API URLs.',
+        source: 'request_validation',
+        providerCode: 'RESTRICTED_BASE_URL',
+        failureCategory: 'bad_request',
+      });
+    }
+    return;
+  }
+
+  let resolved: Array<{ address: string }>;
+  try {
+    resolved = await dnsLookup(hostname, { all: true });
+  } catch {
+    throw new AiServiceError({
+      statusCode: 503,
+      userMessage: `Could not resolve hostname "${hostname}". Check your custom API Base URL.`,
+      source: 'custom',
+      providerCode: 'DNS_LOOKUP_FAILED',
+      failureCategory: 'outage',
+    });
+  }
+
+  if (resolved.length === 0 || resolved.some((entry) => isPrivateOrReservedIp(entry.address))) {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Custom API Base URL resolved to a restricted network address.',
+      source: 'request_validation',
+      providerCode: 'RESTRICTED_BASE_URL',
+      failureCategory: 'bad_request',
+    });
+  }
+}
+
+export function classifyCustomError(
+  status: number,
+  bodyText: string,
+  model: string,
+): AiServiceError {
+  let code = 'CUSTOM_PROVIDER_ERROR';
+  let type = '';
+  let message = bodyText;
+
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { message?: string; type?: string; code?: string | number } | string;
+      message?: string;
+    };
+    if (typeof parsed?.error === 'string') {
+      message = parsed.error;
+    } else if (parsed?.error && typeof parsed.error === 'object') {
+      if (parsed.error.code !== undefined) code = String(parsed.error.code);
+      if (parsed.error.type) type = String(parsed.error.type);
+      if (parsed.error.message) message = parsed.error.message;
+    } else if (typeof parsed?.message === 'string') {
+      message = parsed.message;
+    }
+  } catch {
+    // Plain text fallback
+  }
+
+  const sanitized = sanitizeSecretText(message || `Custom provider HTTP ${status}`);
+  const lower = `${code} ${type} ${sanitized}`.toLowerCase();
+
+  if (status === 401 || lower.includes('invalid api key') || lower.includes('unauthorized')) {
+    return new AiServiceError({
+      statusCode: 401,
+      userMessage: 'Your custom AI provider rejected the API key. Check your key in Settings -> AI Providers.',
+      source: 'custom',
+      providerCode: 'INVALID_API_KEY',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'auth_invalid',
+    });
+  }
+
+  if (status === 402 || lower.includes('insufficient_quota') || lower.includes('insufficient balance') || lower.includes('insufficient credits')) {
+    return new AiServiceError({
+      statusCode: 429,
+      userMessage: 'Your custom AI provider reported insufficient credits or billing quota. Top up credits or switch to a backup provider.',
+      source: 'custom',
+      providerCode: 'QUOTA_EXHAUSTED',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'quota_exhausted',
+    });
+  }
+
+  if (status === 403) {
+    const isKeyRevoked =
+      lower.includes('invalid') || lower.includes('revoked') || lower.includes('disabled');
+    return new AiServiceError({
+      statusCode: 403,
+      userMessage: isKeyRevoked
+        ? 'Your custom AI provider rejected this API key. Verify or rotate your key in Settings -> AI Providers.'
+        : `Your custom API key does not have access to model "${model}".`,
+      source: 'custom',
+      providerCode: code || 'FORBIDDEN',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: isKeyRevoked ? 'auth_invalid' : 'model_access',
+    });
+  }
+
+  if (status === 404 || lower.includes('model_not_found') || lower.includes('does not exist')) {
+    return new AiServiceError({
+      statusCode: 404,
+      userMessage: `Model "${model}" was not found on your custom AI endpoint.`,
+      source: 'custom',
+      providerCode: 'MODEL_NOT_FOUND',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'model_not_found',
+    });
+  }
+
+  if (status === 429) {
+    const isQuota =
+      lower.includes('quota') || lower.includes('billing') || lower.includes('credit') || lower.includes('balance');
+    return new AiServiceError({
+      statusCode: 429,
+      userMessage: isQuota
+        ? 'Custom AI provider quota or credit limit reached. Check your provider billing or switch to a backup provider.'
+        : 'Custom AI provider rate limit reached. Kova will cool down briefly or use a backup model.',
+      source: 'custom',
+      providerCode: isQuota ? 'QUOTA_EXHAUSTED' : 'RATE_LIMITED',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: isQuota ? 'quota_exhausted' : 'rate_limited',
+    });
+  }
+
+  if (status === 400 || status === 422) {
+    return new AiServiceError({
+      statusCode: 400,
+      userMessage: `Custom AI provider rejected the request: ${sanitized}`,
+      source: 'custom',
+      providerCode: code || 'BAD_REQUEST',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: 'bad_request',
+    });
+  }
+
+  if (status >= 500) {
+    return new AiServiceError({
+      statusCode: status === 504 ? 504 : 503,
+      userMessage: 'Your custom AI provider is temporarily unavailable.',
+      source: 'custom',
+      providerCode: code || 'SERVICE_UNAVAILABLE',
+      model,
+      sanitizedProviderMessage: sanitized,
+      failureCategory: status === 504 ? 'timeout' : 'outage',
+    });
+  }
+
+  return new AiServiceError({
+    statusCode: status >= 400 ? status : 500,
+    userMessage: 'Your custom AI provider could not complete that request right now.',
+    source: 'custom',
+    providerCode: code || 'CUSTOM_PROVIDER_ERROR',
+    model,
+    sanitizedProviderMessage: sanitized,
+    failureCategory: 'internal',
+  });
+}
+
+function extractChatCompletionText(data: {
+  choices?: Array<{
+    message?: {
+      content?: string | Array<{ type?: string; text?: string }> | null;
+    };
+  }>;
+}): string {
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
+export class CustomOpenAiCompatibleAdapter implements AiProviderAdapter {
+  readonly id: ActiveAiProviderId = 'custom';
+
+  async generateText(params: {
+    apiKey: string;
+    model: string;
+    request: AiGenerateTextRequest;
+    baseUrl?: string | null;
+  }): Promise<{ text: string; usage: AiUsageMetadata }> {
+    const cleanBaseUrl = validateAndNormalizeCustomBaseUrl(params.baseUrl || '');
+    await assertSafePublicHost(cleanBaseUrl);
+
+    const model = (params.model || DEFAULT_CUSTOM_TEXT_MODEL).trim();
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
+
+    let systemText = params.request.systemInstruction?.trim() || '';
+    const wantsJson = Boolean(params.request.jsonMode || params.request.responseSchema);
+
+    if (params.request.responseSchema) {
+      const jsonSchema = convertGeminiSchemaToJsonSchema(params.request.responseSchema);
+      const schemaDirective = `\n\nRespond ONLY with a valid JSON object strictly matching this JSON Schema:\n${JSON.stringify(jsonSchema)}`;
+      systemText = `${systemText}${schemaDirective}`.trim();
+    } else if (wantsJson && !systemText.toLowerCase().includes('json')) {
+      systemText = `${systemText}\n\nRespond ONLY with valid JSON.`.trim();
+    }
+
+    if (systemText) {
+      messages.push({ role: 'system', content: systemText });
+    }
+
+    if (typeof params.request.contents === 'string') {
+      messages.push({ role: 'user', content: params.request.contents });
+    } else {
+      for (const turn of params.request.contents) {
+        const joined = turn.parts.map((p) => p.text).join('\n').trim();
+        if (!joined) continue;
+        messages.push({
+          role: turn.role === 'model' ? 'assistant' : 'user',
+          content: joined,
+        });
+      }
+    }
+
+    const executeCompletion = async (includeResponseFormat: boolean) => {
+      const body: Record<string, unknown> = {
+        model,
+        messages,
+        ...(includeResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+      };
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+
+      try {
+        const response = await fetch(`${cleanBaseUrl}/chat/completions`, {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+
+        const rawText = await response.text();
+        return { ok: response.ok, status: response.status, rawText };
+      } catch (err) {
+        if (err instanceof AiServiceError) throw err;
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw new AiServiceError({
+            statusCode: 504,
+            userMessage: 'Your custom AI provider took too long to respond. Please try again in a moment.',
+            source: 'custom',
+            providerCode: 'DEADLINE_EXCEEDED',
+            model,
+            sanitizedProviderMessage: `Custom provider timed out after ${PROVIDER_TIMEOUT_MS}ms`,
+            failureCategory: 'timeout',
+          });
+        }
+        throw new AiServiceError({
+          statusCode: 503,
+          userMessage: 'Could not reach your custom AI provider endpoint. Check the Base URL and network connectivity.',
+          source: 'custom',
+          providerCode: 'NETWORK_ERROR',
+          model,
+          sanitizedProviderMessage: sanitizeSecretText(
+            err instanceof Error ? err.message : 'Custom provider network failure',
+          ),
+          failureCategory: 'outage',
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    let res = await executeCompletion(wantsJson);
+    // Some OpenAI-compatible models reject response_format: { type: 'json_object' } with 400.
+    // Retry once without response_format while keeping the JSON system prompt instruction.
+    if (
+      !res.ok &&
+      wantsJson &&
+      (res.status === 400 || res.status === 422) &&
+      /response_format|json_object/i.test(res.rawText)
+    ) {
+      res = await executeCompletion(false);
+    }
+
+    if (!res.ok) {
+      throw classifyCustomError(res.status, res.rawText, model);
+    }
+
+    let data: {
+      choices?: Array<{
+        message?: { content?: string | Array<{ type?: string; text?: string }> | null };
+      }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+      };
+    };
+
+    try {
+      data = JSON.parse(res.rawText);
+    } catch {
+      throw new AiServiceError({
+        statusCode: 502,
+        userMessage: 'Custom AI provider returned a non-JSON response. Verify that the Base URL points to an OpenAI-compatible API.',
+        source: 'custom',
+        providerCode: 'INVALID_RESPONSE_FORMAT',
+        model,
+        failureCategory: 'outage',
+      });
+    }
+
+    return {
+      text: extractChatCompletionText(data),
+      usage: {
+        inputTokens: typeof data.usage?.prompt_tokens === 'number' ? data.usage.prompt_tokens : null,
+        outputTokens:
+          typeof data.usage?.completion_tokens === 'number' ? data.usage.completion_tokens : null,
+        totalTokens: typeof data.usage?.total_tokens === 'number' ? data.usage.total_tokens : null,
+      },
+    };
+  }
+
+  async transcribeAudio(): Promise<{ text: string; usage: AiUsageMetadata }> {
+    throw new AiServiceError({
+      statusCode: 400,
+      userMessage: 'Voice transcription uses Gemini or OpenAI audio models. Select Gemini or OpenAI under Voice Transcription Provider.',
+      source: 'custom',
+      providerCode: 'AUDIO_NOT_SUPPORTED',
+      failureCategory: 'bad_request',
+    });
+  }
+
+  async listModels(apiKey: string, options?: AiAdapterOptions): Promise<AiModelInfo[]> {
+    const cleanBaseUrl = validateAndNormalizeCustomBaseUrl(options?.baseUrl || '');
+    await assertSafePublicHost(cleanBaseUrl);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), KEY_TEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(`${cleanBaseUrl}/models`, {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        throw classifyCustomError(response.status, rawText, options?.defaultModel || DEFAULT_CUSTOM_TEXT_MODEL);
+      }
+
+      const parsed = JSON.parse(rawText) as
+        | { data?: Array<{ id?: string; name?: string }>; models?: Array<{ id?: string; name?: string }> }
+        | Array<{ id?: string; name?: string }>;
+
+      const rawItems = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data)
+          ? parsed.data
+          : Array.isArray(parsed?.models)
+            ? parsed.models
+            : [];
+
+      const byId = new Map<string, AiModelInfo>();
+      const preferredModel = options?.defaultModel?.trim();
+      if (preferredModel) {
+        const inferredPreferred = inferModelInfo('custom', preferredModel);
+        if (inferredPreferred) {
+          byId.set(inferredPreferred.id, { ...inferredPreferred, availability: 'supported' });
+        }
+      }
+
+      for (const item of rawItems) {
+        if (!item?.id || typeof item.id !== 'string') continue;
+        if (byId.size >= 120) break;
+        const inferred = inferModelInfo('custom', item.id, item.name);
+        if (inferred) {
+          byId.set(inferred.id, inferred);
+        }
+      }
+
+      return Array.from(byId.values());
+    } catch (err) {
+      if (err instanceof AiServiceError) throw err;
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new AiServiceError({
+          statusCode: 504,
+          userMessage: 'Timed out while contacting your custom AI endpoint.',
+          source: 'custom',
+          providerCode: 'DEADLINE_EXCEEDED',
+          failureCategory: 'timeout',
+        });
+      }
+      throw new AiServiceError({
+        statusCode: 503,
+        userMessage: 'Could not reach your custom AI endpoint to verify this key.',
+        source: 'custom',
+        providerCode: 'NETWORK_ERROR',
+        sanitizedProviderMessage: sanitizeSecretText(
+          err instanceof Error ? err.message : 'Custom endpoint model list error',
+        ),
+        failureCategory: 'outage',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async testKey(apiKey: string, options?: AiAdapterOptions): Promise<AiProviderTestOutput> {
+    const testedAt = new Date().toISOString();
+    const defaultModel = options?.defaultModel?.trim() || null;
+
+    let cleanBaseUrl: string;
+    try {
+      cleanBaseUrl = validateAndNormalizeCustomBaseUrl(options?.baseUrl || '');
+    } catch (err) {
+      const classified =
+        err instanceof AiServiceError
+          ? err
+          : new AiServiceError({
+              statusCode: 400,
+              userMessage: 'Enter a valid HTTPS API Base URL.',
+              source: 'request_validation',
+              failureCategory: 'bad_request',
+            });
+      return {
+        valid: false,
+        provider: 'custom',
+        status: 'error',
+        message: classified.userMessage,
+        testedAt,
+        checksBillingQuota: false,
+        availableModels: [],
+      };
+    }
+
+    try {
+      const models = await this.listModels(apiKey, { baseUrl: cleanBaseUrl, defaultModel });
+      const verifiedCount = models.filter((m) => m.availability === 'verified').length;
+      const host = new URL(cleanBaseUrl).host;
+      return {
+        valid: true,
+        provider: 'custom',
+        status: 'connected',
+        message:
+          verifiedCount > 0
+            ? `Key authenticated with ${host} (${verifiedCount} models discovered). Connection tests verify auth only - runtime quotas and model access still apply.`
+            : `Key authenticated with ${host}. Runtime quotas and model access still apply.`,
+        testedAt,
+        checksBillingQuota: false,
+        availableModels: models,
+      };
+    } catch (err) {
+      const classified =
+        err instanceof AiServiceError
+          ? err
+          : classifyCustomError(500, String(err || ''), defaultModel || DEFAULT_CUSTOM_TEXT_MODEL);
+
+      // Some custom OpenAI-compatible gateways do not implement GET /models (returning 404/405/501).
+      // When a defaultModel is supplied, run a minimal 1-token chat completion probe to verify auth.
+      if (
+        defaultModel &&
+        (classified.statusCode === 404 || classified.statusCode === 405 || classified.statusCode === 501)
+      ) {
+        try {
+          await assertSafePublicHost(cleanBaseUrl);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), KEY_TEST_TIMEOUT_MS);
+          try {
+            const probeRes = await fetch(`${cleanBaseUrl}/chat/completions`, {
+              method: 'POST',
+              redirect: 'error',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model: defaultModel,
+                messages: [{ role: 'user', content: 'ping' }],
+                max_tokens: 1,
+              }),
+              signal: controller.signal,
+            });
+            const probeText = await probeRes.text();
+            if (!probeRes.ok) {
+              throw classifyCustomError(probeRes.status, probeText, defaultModel);
+            }
+            const host = new URL(cleanBaseUrl).host;
+            const inferred = inferModelInfo('custom', defaultModel);
+            return {
+              valid: true,
+              provider: 'custom',
+              status: 'connected',
+              message: `Verified with ${host} using model "${defaultModel}".`,
+              testedAt,
+              checksBillingQuota: true,
+              availableModels: inferred ? [inferred] : [],
+            };
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch (probeErr) {
+          const probeClassified =
+            probeErr instanceof AiServiceError
+              ? probeErr
+              : classifyCustomError(500, String(probeErr || ''), defaultModel);
+          return {
+            valid: false,
+            provider: 'custom',
+            status: probeClassified.keyStatusImpact ?? 'temporarily_unavailable',
+            message: probeClassified.userMessage,
+            testedAt,
+            checksBillingQuota: true,
+            availableModels: [],
+          };
+        }
+      }
+
+      return {
+        valid: false,
+        provider: 'custom',
+        status: classified.keyStatusImpact ?? 'temporarily_unavailable',
+        message: classified.userMessage,
+        testedAt,
+        checksBillingQuota: false,
+        availableModels: defaultModel
+          ? [inferModelInfo('custom', defaultModel)].filter((m): m is AiModelInfo => Boolean(m))
+          : [],
+      };
+    }
+  }
+}
+
+// =========================================================================
 // PROVIDER REGISTRY & AUTOMATIC FALLBACK ENGINE
 // =========================================================================
 
 const adapters: Record<ActiveAiProviderId, AiProviderAdapter> = {
   gemini: new GeminiProviderAdapter(),
   openai: new OpenAiProviderAdapter(),
+  custom: new CustomOpenAiCompatibleAdapter(),
 };
 
 export function getProviderAdapter(provider: ActiveAiProviderId): AiProviderAdapter {
@@ -1224,7 +1939,7 @@ export async function executeWithFallback(params: {
     throw new AiServiceError({
       statusCode: 503,
       userMessage:
-        'No AI provider key is configured. Add a Gemini or OpenAI API key in Settings -> AI Providers.',
+        'No AI provider key is configured. Add a Gemini, OpenAI, or Custom API key in Settings -> AI Providers.',
       source: 'server',
       providerCode: 'NO_AI_PROVIDER_CONFIGURED',
       failureCategory: 'not_configured',
@@ -1250,11 +1965,13 @@ export async function executeWithFallback(params: {
                 apiKey: candidate.apiKey,
                 model: candidate.model,
                 request: params.audioRequest!,
+                baseUrl: candidate.baseUrl,
               })
             : await adapter.generateText({
                 apiKey: candidate.apiKey,
                 model: candidate.model,
                 request: params.textRequest!,
+                baseUrl: candidate.baseUrl,
               });
 
         if (params.onAttemptComplete) {

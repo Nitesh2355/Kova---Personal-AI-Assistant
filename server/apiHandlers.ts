@@ -19,6 +19,7 @@ import {
   GEMINI_TEXT_MODEL,
   GEMINI_TRANSCRIBE_MODEL,
   getProviderAdapter,
+  validateAndNormalizeCustomBaseUrl,
   type AiErrorSource,
 } from './aiProvider.ts';
 import { EncryptionConfigError, sanitizeSecretText } from './crypto.ts';
@@ -34,6 +35,7 @@ import {
 } from './keyStore.ts';
 import {
   ACTIVE_PROVIDERS,
+  VOICE_PROVIDERS,
   getCatalogModels,
   getDefaultAudioModelForProvider,
   getDefaultTextModelForProvider,
@@ -49,6 +51,7 @@ import type {
   RecommendationAction,
   RecommendationActionType,
   RecommendationCategory,
+  VoiceAiProviderId,
   VoiceLanguage,
 } from '../src/shared/types.ts';
 
@@ -1221,10 +1224,22 @@ function parseActiveProvider(raw: unknown): ActiveAiProviderId | null {
   return ACTIVE_PROVIDERS.has(clean as ActiveAiProviderId) ? (clean as ActiveAiProviderId) : null;
 }
 
+function parseVoiceProvider(raw: unknown): VoiceAiProviderId | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase();
+  return VOICE_PROVIDERS.has(clean as VoiceAiProviderId) ? (clean as VoiceAiProviderId) : null;
+}
+
+function parseOptionalModelId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().slice(0, 120);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function validateRawApiKey(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (trimmed.length < 12 || trimmed.length > 300 || /\s/.test(trimmed)) {
+  if (trimmed.length < 8 || trimmed.length > 300 || /\s/.test(trimmed)) {
     return null;
   }
   return trimmed;
@@ -1275,7 +1290,7 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
             statusCode: 400,
             source: 'request_validation',
             code: 'INVALID_PROVIDER',
-            userMessage: 'Select a supported provider (Gemini or OpenAI).',
+            userMessage: 'Select a supported provider (Gemini, OpenAI, or Custom).',
           });
           return;
         }
@@ -1290,7 +1305,31 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
           });
           return;
         }
-        const test = await getProviderAdapter(provider).testKey(apiKey);
+
+        let normalizedBaseUrl: string | null = null;
+        let defaultModel: string | null = null;
+        if (provider === 'custom') {
+          normalizedBaseUrl = validateAndNormalizeCustomBaseUrl(
+            typeof ctx.body.baseUrl === 'string' ? ctx.body.baseUrl : '',
+          );
+          defaultModel = parseOptionalModelId(ctx.body.defaultModel);
+          if (defaultModel && !validateModelCapability('custom', defaultModel, 'chat').valid) {
+            sendApiError(res, {
+              requestId: ctx.requestId,
+              endpoint: ctx.endpoint,
+              statusCode: 400,
+              source: 'request_validation',
+              code: 'INVALID_DEFAULT_MODEL',
+              userMessage: 'Enter a valid default model ID without spaces.',
+            });
+            return;
+          }
+        }
+
+        const test = await getProviderAdapter(provider).testKey(apiKey, {
+          baseUrl: normalizedBaseUrl,
+          defaultModel,
+        });
         sendJson(res, 200, { test });
         return;
       }
@@ -1310,7 +1349,10 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
           return;
         }
         const owned = await decryptOwnedKeyForServerUse(ctx.supabase, ctx.userId, keyId);
-        const test = await getProviderAdapter(owned.provider).testKey(owned.apiKey);
+        const test = await getProviderAdapter(owned.provider).testKey(owned.apiKey, {
+          baseUrl: owned.baseUrl,
+          defaultModel: owned.defaultModel,
+        });
         const updatedKey = await recordManualKeyTestResult(ctx.supabase, ctx.userId, keyId, test);
         sendJson(res, 200, { test, key: updatedKey });
         return;
@@ -1331,7 +1373,7 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
           statusCode: 400,
           source: 'request_validation',
           code: 'INVALID_PROVIDER',
-          userMessage: 'Select a supported provider (Gemini or OpenAI).',
+          userMessage: 'Select a supported provider (Gemini, OpenAI, or Custom).',
         });
         return;
       }
@@ -1358,6 +1400,26 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         return;
       }
 
+      let normalizedBaseUrl: string | null = null;
+      let defaultModel: string | null = null;
+      if (provider === 'custom') {
+        normalizedBaseUrl = validateAndNormalizeCustomBaseUrl(
+          typeof ctx.body.baseUrl === 'string' ? ctx.body.baseUrl : '',
+        );
+        defaultModel = parseOptionalModelId(ctx.body.defaultModel);
+        if (defaultModel && !validateModelCapability('custom', defaultModel, 'chat').valid) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_DEFAULT_MODEL',
+            userMessage: 'Enter a valid default model ID without spaces.',
+          });
+          return;
+        }
+      }
+
       let status: AiKeyStatus = 'connected';
       let lastTestedAt: string | null = null;
       let lastTestValid: boolean | null = null;
@@ -1365,12 +1427,18 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
       let lastError: string | null = null;
 
       if (ctx.body.verifyBeforeSave !== false) {
-        const test = await getProviderAdapter(provider).testKey(apiKey);
+        const test = await getProviderAdapter(provider).testKey(apiKey, {
+          baseUrl: normalizedBaseUrl,
+          defaultModel,
+        });
         lastTestedAt = test.testedAt || new Date().toISOString();
         lastTestValid = test.valid;
         lastTestMessage = test.message;
         status = test.status;
         lastError = test.valid ? null : test.message;
+        if (provider === 'custom' && !defaultModel && test.availableModels.length > 0) {
+          defaultModel = test.availableModels[0].id;
+        }
         if (!test.valid && ctx.body.allowUnverified !== true) {
           sendApiError(res, {
             requestId: ctx.requestId,
@@ -1388,6 +1456,8 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         provider,
         label,
         apiKey,
+        baseUrl: normalizedBaseUrl,
+        defaultModel,
         status,
         lastTestedAt,
         lastTestValid,
@@ -1415,6 +1485,8 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
       const patch: {
         label?: string;
         apiKey?: string;
+        baseUrl?: string | null;
+        defaultModel?: string | null;
         enabled?: boolean;
         status?: AiKeyStatus;
         lastTestedAt?: string | null;
@@ -1444,6 +1516,66 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         patch.enabled = ctx.body.enabled;
       }
 
+      let storedProvider: ActiveAiProviderId | null = null;
+      let storedBaseUrl: string | null = null;
+      let storedDefaultModel: string | null = null;
+
+      if (
+        ctx.body.apiKey !== undefined ||
+        ctx.body.baseUrl !== undefined ||
+        ctx.body.defaultModel !== undefined
+      ) {
+        const storedRes = await ctx.supabase
+          .from('ai_provider_keys')
+          .select('provider, base_url, default_model')
+          .eq('id', keyId)
+          .eq('user_id', ctx.userId)
+          .maybeSingle();
+
+        if (storedRes.error && storedRes.error.message?.includes('does not exist')) {
+          const fallbackRes = await ctx.supabase
+            .from('ai_provider_keys')
+            .select('provider')
+            .eq('id', keyId)
+            .eq('user_id', ctx.userId)
+            .maybeSingle();
+          storedProvider = parseActiveProvider(
+            (fallbackRes.data as { provider?: string } | null)?.provider,
+          );
+        } else {
+          const row = storedRes.data as {
+            provider?: string;
+            base_url?: string | null;
+            default_model?: string | null;
+          } | null;
+          storedProvider = parseActiveProvider(row?.provider);
+          storedBaseUrl = row?.base_url ?? null;
+          storedDefaultModel = row?.default_model ?? null;
+        }
+      }
+
+      if (ctx.body.baseUrl !== undefined && storedProvider === 'custom') {
+        patch.baseUrl = validateAndNormalizeCustomBaseUrl(
+          typeof ctx.body.baseUrl === 'string' ? ctx.body.baseUrl : '',
+        );
+      }
+
+      if (ctx.body.defaultModel !== undefined && storedProvider === 'custom') {
+        const parsedModel = parseOptionalModelId(ctx.body.defaultModel);
+        if (parsedModel && !validateModelCapability('custom', parsedModel, 'chat').valid) {
+          sendApiError(res, {
+            requestId: ctx.requestId,
+            endpoint: ctx.endpoint,
+            statusCode: 400,
+            source: 'request_validation',
+            code: 'INVALID_DEFAULT_MODEL',
+            userMessage: 'Enter a valid default model ID without spaces.',
+          });
+          return;
+        }
+        patch.defaultModel = parsedModel;
+      }
+
       if (ctx.body.apiKey !== undefined) {
         const rotatedKey = validateRawApiKey(ctx.body.apiKey);
         if (!rotatedKey) {
@@ -1459,19 +1591,17 @@ export async function handleAiKeys(req: ApiRequest, res: ApiResponse): Promise<v
         }
         patch.apiKey = rotatedKey;
 
-        // Always validate rotated key against the stored key's real provider
-        const { data: storedRow } = await ctx.supabase
-          .from('ai_provider_keys')
-          .select('provider')
-          .eq('id', keyId)
-          .eq('user_id', ctx.userId)
-          .maybeSingle();
-        const storedProvider = parseActiveProvider(
-          (storedRow as { provider?: string } | null)?.provider,
-        );
-
         if (storedProvider && ctx.body.verifyBeforeSave !== false) {
-          const test = await getProviderAdapter(storedProvider).testKey(rotatedKey);
+          const effectiveBaseUrl =
+            storedProvider === 'custom' ? (patch.baseUrl ?? storedBaseUrl) : null;
+          const effectiveDefaultModel =
+            storedProvider === 'custom'
+              ? (patch.defaultModel !== undefined ? patch.defaultModel : storedDefaultModel)
+              : null;
+          const test = await getProviderAdapter(storedProvider).testKey(rotatedKey, {
+            baseUrl: effectiveBaseUrl,
+            defaultModel: effectiveDefaultModel,
+          });
           patch.lastTestedAt = test.testedAt || new Date().toISOString();
           patch.lastTestValid = test.valid;
           patch.lastTestMessage = test.message;
@@ -1552,7 +1682,7 @@ export async function handleAiConfig(req: ApiRequest, res: ApiResponse): Promise
     }
 
     const primaryProvider = parseActiveProvider(ctx.body.primaryProvider);
-    const voiceProvider = parseActiveProvider(ctx.body.voiceProvider) ?? 'gemini';
+    const voiceProvider = parseVoiceProvider(ctx.body.voiceProvider) ?? 'gemini';
     if (!primaryProvider) {
       sendApiError(res, {
         requestId: ctx.requestId,
@@ -1560,7 +1690,7 @@ export async function handleAiConfig(req: ApiRequest, res: ApiResponse): Promise
         statusCode: 400,
         source: 'request_validation',
         code: 'INVALID_PROVIDER',
-        userMessage: 'Select a valid primary AI provider (Gemini or OpenAI).',
+        userMessage: 'Select a valid primary AI provider (Gemini, OpenAI, or Custom).',
       });
       return;
     }
@@ -1651,18 +1781,36 @@ export async function handleAiModels(req: ApiRequest, res: ApiResponse): Promise
     const keyId = typeof keyIdRaw === 'string' && UUID_PATTERN.test(keyIdRaw.trim()) ? keyIdRaw.trim() : null;
 
     let apiKeyForLiveFetch: string | null = null;
+    let baseUrlForLiveFetch: string | null = null;
+    let defaultModelForLiveFetch: string | null = null;
+
     if (keyId) {
       const owned = await decryptOwnedKeyForServerUse(ctx.supabase, ctx.userId, keyId);
       if (owned.provider === provider) {
         apiKeyForLiveFetch = owned.apiKey;
+        baseUrlForLiveFetch = owned.baseUrl;
+        defaultModelForLiveFetch = owned.defaultModel;
       }
     } else if (ctx.method === 'POST' && ctx.body.apiKey) {
       apiKeyForLiveFetch = validateRawApiKey(ctx.body.apiKey);
+      if (provider === 'custom') {
+        try {
+          baseUrlForLiveFetch = validateAndNormalizeCustomBaseUrl(
+            typeof ctx.body.baseUrl === 'string' ? ctx.body.baseUrl : '',
+          );
+        } catch {
+          baseUrlForLiveFetch = null;
+        }
+        defaultModelForLiveFetch = parseOptionalModelId(ctx.body.defaultModel);
+      }
     }
 
-    if (apiKeyForLiveFetch) {
+    if (apiKeyForLiveFetch && (provider !== 'custom' || baseUrlForLiveFetch)) {
       try {
-        const liveModels = await getProviderAdapter(provider).listModels(apiKeyForLiveFetch);
+        const liveModels = await getProviderAdapter(provider).listModels(apiKeyForLiveFetch, {
+          baseUrl: baseUrlForLiveFetch,
+          defaultModel: defaultModelForLiveFetch,
+        });
         sendJson(res, 200, { provider, models: liveModels, source: 'live' });
         return;
       } catch {

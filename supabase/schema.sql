@@ -300,11 +300,20 @@ CREATE TABLE IF NOT EXISTS public.ai_provider_keys (
 
 -- Idempotent upgrade for existing installations (preserves all existing encrypted keys)
 ALTER TABLE public.ai_provider_keys
+  ADD COLUMN IF NOT EXISTS base_url TEXT,
+  ADD COLUMN IF NOT EXISTS default_model TEXT,
   ADD COLUMN IF NOT EXISTS last_test_valid BOOLEAN,
   ADD COLUMN IF NOT EXISTS last_test_message TEXT,
   ADD COLUMN IF NOT EXISTS last_error_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS last_error_category TEXT,
   ADD COLUMN IF NOT EXISTS cooldown_until TIMESTAMPTZ;
+
+ALTER TABLE public.ai_provider_keys
+  DROP CONSTRAINT IF EXISTS ai_provider_keys_provider_check;
+
+ALTER TABLE public.ai_provider_keys
+  ADD CONSTRAINT ai_provider_keys_provider_check
+  CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek', 'custom'));
 
 ALTER TABLE public.ai_provider_keys
   DROP CONSTRAINT IF EXISTS ai_provider_keys_status_check;
@@ -325,6 +334,10 @@ ALTER TABLE public.ai_provider_keys
 
 CREATE INDEX IF NOT EXISTS idx_ai_provider_keys_user_provider
   ON public.ai_provider_keys(user_id, provider, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ai_provider_keys_user_custom
+  ON public.ai_provider_keys(user_id, provider, created_at DESC)
+  WHERE provider = 'custom';
 
 -- 11. Per-User AI Routing, Default Model & Fallback Chain Settings
 CREATE TABLE IF NOT EXISTS public.ai_provider_settings (

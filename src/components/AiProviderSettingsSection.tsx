@@ -8,6 +8,7 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
@@ -31,6 +32,7 @@ import type {
   AiProviderManagerState,
   AiProviderSettings,
   MaskedAiProviderKey,
+  VoiceAiProviderId,
 } from '../shared/types.ts';
 
 interface AiProviderSettingsSectionProps {
@@ -57,7 +59,67 @@ const PROVIDER_META: Record<
     defaultText: 'gpt-4o-mini',
     defaultAudio: 'gpt-4o-mini-transcribe',
   },
+  custom: {
+    name: 'Other / Custom API Key',
+    shortName: 'Custom',
+    keyPlaceholder: 'Paste your API key...',
+    defaultText: 'gpt-4o-mini',
+    defaultAudio: 'gemini-3.5-transcribe',
+  },
 };
+
+const CUSTOM_PROVIDER_PRESETS: Array<{
+  id: string;
+  name: string;
+  baseUrl: string;
+  defaultModel: string;
+}> = [
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'openai/gpt-4o-mini',
+  },
+  {
+    id: 'groq',
+    name: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'llama-3.3-70b-versatile',
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+  },
+  {
+    id: 'xai',
+    name: 'xAI Grok',
+    baseUrl: 'https://api.x.ai/v1',
+    defaultModel: 'grok-3-mini',
+  },
+  {
+    id: 'mistral',
+    name: 'Mistral',
+    baseUrl: 'https://api.mistral.ai/v1',
+    defaultModel: 'mistral-small-latest',
+  },
+  {
+    id: 'together',
+    name: 'Together',
+    baseUrl: 'https://api.together.xyz/v1',
+    defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+  },
+];
+
+function formatEndpointHost(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
+}
 
 function statusPresentation(status: AiKeyStatus): {
   label: string;
@@ -157,10 +219,15 @@ function formatUsd(val: number | null): string {
 // or external provider health checks on every render/mount.
 const SETTINGS_CACHE_TTL_MS = 30_000;
 let cachedManagerState: { data: AiProviderManagerState; fetchedAt: number } | null = null;
-let cachedModelsByProvider: Record<ActiveAiProviderId, AiModelInfo[]> = { gemini: [], openai: [] };
+let cachedModelsByProvider: Record<ActiveAiProviderId, AiModelInfo[]> = {
+  gemini: [],
+  openai: [],
+  custom: [],
+};
 let cachedModelsSource: Record<ActiveAiProviderId, 'live' | 'catalog'> = {
   gemini: 'catalog',
   openai: 'catalog',
+  custom: 'catalog',
 };
 
 export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectionProps) {
@@ -174,9 +241,17 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
   // Catalog / live-synced models per provider (populated from catalog on load; live fetch is manual only)
   const [modelsByProvider, setModelsByProvider] = useState<Record<ActiveAiProviderId, AiModelInfo[]>>(
     () =>
-      cachedModelsByProvider.gemini.length > 0 || cachedModelsByProvider.openai.length > 0
+      cachedModelsByProvider.gemini.length > 0 ||
+      cachedModelsByProvider.openai.length > 0 ||
+      cachedModelsByProvider.custom.length > 0
         ? cachedModelsByProvider
-        : cachedManagerState?.data.catalogModels ?? { gemini: [], openai: [] },
+        : cachedManagerState?.data.catalogModels
+          ? {
+              gemini: cachedManagerState.data.catalogModels.gemini ?? [],
+              openai: cachedManagerState.data.catalogModels.openai ?? [],
+              custom: cachedManagerState.data.catalogModels.custom ?? [],
+            }
+          : { gemini: [], openai: [], custom: [] },
   );
   const [modelsSource, setModelsSource] = useState<Record<ActiveAiProviderId, 'live' | 'catalog'>>(
     () => cachedModelsSource,
@@ -188,6 +263,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
   const [newProvider, setNewProvider] = useState<ActiveAiProviderId>('gemini');
   const [newLabel, setNewLabel] = useState('');
   const [newApiKey, setNewApiKey] = useState('');
+  const [newBaseUrl, setNewBaseUrl] = useState('');
+  const [newDefaultModel, setNewDefaultModel] = useState('');
   const [showNewKey, setShowNewKey] = useState(false);
   const [testingNewKey, setTestingNewKey] = useState(false);
   const [newKeyTest, setNewKeyTest] = useState<AiKeyTestResult | null>(null);
@@ -197,6 +274,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
   const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editRotateKey, setEditRotateKey] = useState('');
+  const [editBaseUrl, setEditBaseUrl] = useState('');
+  const [editDefaultModel, setEditDefaultModel] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [togglingKeyId, setTogglingKeyId] = useState<string | null>(null);
@@ -258,8 +337,9 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
       setDraftSettings((prev) => prev ?? cachedManagerState!.data.settings);
       if (cachedManagerState.data.catalogModels) {
         setModelsByProvider((prev) => ({
-          gemini: prev.gemini.length > 0 ? prev.gemini : cachedManagerState!.data.catalogModels!.gemini,
-          openai: prev.openai.length > 0 ? prev.openai : cachedManagerState!.data.catalogModels!.openai,
+          gemini: prev.gemini.length > 0 ? prev.gemini : cachedManagerState!.data.catalogModels!.gemini ?? [],
+          openai: prev.openai.length > 0 ? prev.openai : cachedManagerState!.data.catalogModels!.openai ?? [],
+          custom: prev.custom.length > 0 ? prev.custom : cachedManagerState!.data.catalogModels!.custom ?? [],
         }));
       }
       setLoading(false);
@@ -277,8 +357,9 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
       if (data.catalogModels) {
         setModelsByProvider((prev) => {
           const next = {
-            gemini: prev.gemini.length > 0 ? prev.gemini : data.catalogModels!.gemini,
-            openai: prev.openai.length > 0 ? prev.openai : data.catalogModels!.openai,
+            gemini: prev.gemini.length > 0 ? prev.gemini : data.catalogModels!.gemini ?? [],
+            openai: prev.openai.length > 0 ? prev.openai : data.catalogModels!.openai ?? [],
+            custom: prev.custom.length > 0 ? prev.custom : data.catalogModels!.custom ?? [],
           };
           cachedModelsByProvider = next;
           return next;
@@ -300,17 +381,37 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
     () => ({
       gemini: keys.filter((k) => k.provider === 'gemini' && k.enabled),
       openai: keys.filter((k) => k.provider === 'openai' && k.enabled),
+      custom: keys.filter((k) => k.provider === 'custom' && k.enabled),
     }),
     [keys],
   );
 
-  const chatModelsByProvider = useMemo(
-    () => ({
+  const chatModelsByProvider = useMemo(() => {
+    const discoveredCustom = modelsByProvider.custom.filter((m) => m.supportsChat && m.supportsJson);
+    const seenCustom = new Set(discoveredCustom.map((m) => m.id));
+    const savedCustomDefaults: AiModelInfo[] = [];
+    for (const k of keys) {
+      if (k.provider === 'custom' && k.defaultModel && !seenCustom.has(k.defaultModel)) {
+        seenCustom.add(k.defaultModel);
+        savedCustomDefaults.push({
+          id: k.defaultModel,
+          provider: 'custom',
+          displayName: k.defaultModel,
+          supportsChat: true,
+          supportsJson: true,
+          supportsAudio: false,
+          availability: 'supported',
+          pricingPer1M: null,
+        });
+      }
+    }
+
+    return {
       gemini: modelsByProvider.gemini.filter((m) => m.supportsChat && m.supportsJson),
       openai: modelsByProvider.openai.filter((m) => m.supportsChat && m.supportsJson),
-    }),
-    [modelsByProvider],
-  );
+      custom: [...savedCustomDefaults, ...discoveredCustom],
+    };
+  }, [modelsByProvider, keys]);
 
   const audioModelsByProvider = useMemo(
     () => ({
@@ -331,22 +432,54 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
     return {
       gemini: compute('gemini'),
       openai: compute('openai'),
+      custom: compute('custom'),
     };
   }, [keys, state?.legacyGeminiConfigured]);
 
+  const resolveDefaultModelForProvider = useCallback(
+    (provider: ActiveAiProviderId, keyId: string | null): string => {
+      if (provider === 'custom') {
+        const selectedKey =
+          (keyId ? enabledKeysByProvider.custom.find((k) => k.id === keyId) : null) ??
+          enabledKeysByProvider.custom[0];
+        if (selectedKey?.defaultModel) return selectedKey.defaultModel;
+      }
+      return chatModelsByProvider[provider][0]?.id ?? PROVIDER_META[provider].defaultText;
+    },
+    [enabledKeysByProvider, chatModelsByProvider],
+  );
+
   const handleTestNewKey = async () => {
     if (!newApiKey.trim() || testingNewKey) return;
+    if (newProvider === 'custom' && !newBaseUrl.trim()) return;
     setTestingNewKey(true);
     setNewKeyTest(null);
     try {
       const { test } = await aiSettingsApi.testKey({
         provider: newProvider,
         apiKey: newApiKey.trim(),
+        ...(newProvider === 'custom'
+          ? {
+              baseUrl: newBaseUrl.trim(),
+              ...(newDefaultModel.trim() ? { defaultModel: newDefaultModel.trim() } : {}),
+            }
+          : {}),
       });
       setNewKeyTest(test);
       if (test.valid && test.availableModels.length > 0) {
-        setModelsByProvider((prev) => ({ ...prev, [newProvider]: test.availableModels }));
-        setModelsSource((prev) => ({ ...prev, [newProvider]: 'live' }));
+        setModelsByProvider((prev) => {
+          const next = { ...prev, [newProvider]: test.availableModels };
+          cachedModelsByProvider = next;
+          return next;
+        });
+        setModelsSource((prev) => {
+          const next = { ...prev, [newProvider]: 'live' as const };
+          cachedModelsSource = next;
+          return next;
+        });
+        if (newProvider === 'custom' && !newDefaultModel.trim()) {
+          setNewDefaultModel(test.availableModels[0].id);
+        }
       }
     } catch (err) {
       setNewKeyTest({
@@ -364,17 +497,26 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
   const handleSaveNewKey = async (e: FormEvent) => {
     e.preventDefault();
     if (!newLabel.trim() || !newApiKey.trim() || savingNewKey) return;
+    if (newProvider === 'custom' && !newBaseUrl.trim()) return;
     setSavingNewKey(true);
     try {
       const { key } = await aiSettingsApi.addKey({
         provider: newProvider,
         label: newLabel.trim(),
         apiKey: newApiKey.trim(),
+        ...(newProvider === 'custom'
+          ? {
+              baseUrl: newBaseUrl.trim(),
+              ...(newDefaultModel.trim() ? { defaultModel: newDefaultModel.trim() } : {}),
+            }
+          : {}),
         verifyBeforeSave: true,
       });
       // Immediately clear plaintext secret from component memory
       setNewApiKey('');
       setNewLabel('');
+      setNewBaseUrl('');
+      setNewDefaultModel('');
       setNewKeyTest(null);
       setShowNewKey(false);
       setAddFormOpen(false);
@@ -439,11 +581,18 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
 
   const handleSaveEditKey = async (key: MaskedAiProviderKey) => {
     if (!editLabel.trim() || savingEdit) return;
+    if (key.provider === 'custom' && !editBaseUrl.trim()) return;
     setSavingEdit(true);
     try {
       const { key: updated } = await aiSettingsApi.updateKey({
         keyId: key.id,
         label: editLabel.trim(),
+        ...(key.provider === 'custom'
+          ? {
+              baseUrl: editBaseUrl.trim(),
+              defaultModel: editDefaultModel.trim(),
+            }
+          : {}),
         ...(editRotateKey.trim()
           ? { apiKey: editRotateKey.trim(), verifyBeforeSave: true }
           : {}),
@@ -453,6 +602,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
       );
       setEditingKeyId(null);
       setEditRotateKey('');
+      setEditBaseUrl('');
+      setEditDefaultModel('');
       onNotify('API key updated', updated.label);
     } catch (err) {
       onNotify('Could not update key', err instanceof Error ? err.message : 'Please try again.');
@@ -480,14 +631,15 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
 
   const handleAddFallback = () => {
     if (!draftSettings) return;
-    const altProvider: ActiveAiProviderId =
-      draftSettings.primaryProvider === 'openai' ? 'gemini' : 'openai';
+    const candidateProviders: ActiveAiProviderId[] = ['gemini', 'openai', 'custom'].filter(
+      (p) => p !== draftSettings.primaryProvider,
+    ) as ActiveAiProviderId[];
     const preferredProvider: ActiveAiProviderId =
-      enabledKeysByProvider[altProvider].length > 0 ? altProvider : draftSettings.primaryProvider;
+      candidateProviders.find((p) => enabledKeysByProvider[p].length > 0) ??
+      candidateProviders[0] ??
+      draftSettings.primaryProvider;
     const defaultKey = enabledKeysByProvider[preferredProvider][0]?.id ?? null;
-    const defaultModel =
-      chatModelsByProvider[preferredProvider][0]?.id ??
-      PROVIDER_META[preferredProvider].defaultText;
+    const defaultModel = resolveDefaultModelForProvider(preferredProvider, defaultKey);
 
     const nextEntry: AiFallbackEntry = {
       id: `fb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -519,8 +671,12 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
       const merged = { ...entry, ...patch };
       if (patch.provider && patch.provider !== entry.provider) {
         merged.keyId = enabledKeysByProvider[patch.provider][0]?.id ?? null;
-        merged.model =
-          chatModelsByProvider[patch.provider][0]?.id ?? PROVIDER_META[patch.provider].defaultText;
+        merged.model = resolveDefaultModelForProvider(patch.provider, merged.keyId);
+      } else if (patch.keyId !== undefined && merged.provider === 'custom') {
+        const pickedKey = enabledKeysByProvider.custom.find((k) => k.id === patch.keyId);
+        if (pickedKey?.defaultModel) {
+          merged.model = pickedKey.defaultModel;
+        }
       }
       return merged;
     });
@@ -595,7 +751,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
 
       {/* Connected provider status strip */}
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-        {(['gemini', 'openai'] as ActiveAiProviderId[]).map((pid) => {
+        {(['gemini', 'openai', 'custom'] as ActiveAiProviderId[]).map((pid) => {
           const summary = providerSummaryStatus[pid];
           return (
             <span
@@ -707,8 +863,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
             <div className="space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-ink-muted">
-                  Add one or more Gemini or OpenAI keys. Keys are encrypted on the server and never
-                  shown in full again.
+                  Add Gemini, OpenAI, or any OpenAI-compatible custom API key. Keys are encrypted on
+                  the server and never shown in full again.
                 </p>
                 {!addFormOpen && (
                   <button
@@ -739,6 +895,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                       onClick={() => {
                         setAddFormOpen(false);
                         setNewApiKey('');
+                        setNewBaseUrl('');
+                        setNewDefaultModel('');
                         setNewKeyTest(null);
                       }}
                       aria-label="Close add key form"
@@ -763,6 +921,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                       >
                         <option value="gemini">Google Gemini</option>
                         <option value="openai">OpenAI GPT</option>
+                        <option value="custom">Other / Custom API Key</option>
                       </select>
                     </div>
 
@@ -775,7 +934,11 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                         value={newLabel}
                         onChange={(e) => setNewLabel(e.target.value)}
                         placeholder={
-                          newProvider === 'openai' ? 'e.g. Work OpenAI' : 'e.g. Personal Gemini'
+                          newProvider === 'openai'
+                            ? 'e.g. Work OpenAI'
+                            : newProvider === 'custom'
+                              ? 'e.g. OpenRouter or DeepSeek'
+                              : 'e.g. Personal Gemini'
                         }
                         maxLength={64}
                         required
@@ -783,6 +946,85 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                       />
                     </div>
                   </div>
+
+                  {newProvider === 'custom' && (
+                    <div className="rounded-lg bg-surface/70 border border-edge p-3 space-y-2.5">
+                      <div className="space-y-1.5">
+                        <span className="block text-[11px] font-medium text-ink-muted">
+                          Quick presets (OpenAI-compatible)
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {CUSTOM_PROVIDER_PRESETS.map((preset) => {
+                            const selected = newBaseUrl.trim() === preset.baseUrl;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => {
+                                  setNewBaseUrl(preset.baseUrl);
+                                  setNewDefaultModel(preset.defaultModel);
+                                  if (
+                                    !newLabel.trim() ||
+                                    CUSTOM_PROVIDER_PRESETS.some((p) => p.name === newLabel.trim())
+                                  ) {
+                                    setNewLabel(preset.name);
+                                  }
+                                  setNewKeyTest(null);
+                                }}
+                                className={`h-7 px-2.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'bg-[#8215F5]/15 border-[#8215F5]/50 text-accent-soft'
+                                    : 'bg-canvas hover:bg-elevated border-edge text-ink-soft hover:text-ink'
+                                }`}
+                              >
+                                {preset.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-ink-muted mb-1">
+                            API Base URL (HTTPS)
+                          </label>
+                          <input
+                            type="url"
+                            value={newBaseUrl}
+                            onChange={(e) => {
+                              setNewBaseUrl(e.target.value);
+                              setNewKeyTest(null);
+                            }}
+                            placeholder="https://openrouter.ai/api/v1"
+                            required
+                            className="w-full h-9 px-3 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-medium text-ink-muted mb-1">
+                            Default Model ID
+                          </label>
+                          <input
+                            type="text"
+                            value={newDefaultModel}
+                            onChange={(e) => {
+                              setNewDefaultModel(e.target.value);
+                              setNewKeyTest(null);
+                            }}
+                            placeholder="e.g. deepseek-chat or openai/gpt-4o-mini"
+                            maxLength={120}
+                            className="w-full h-9 px-3 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[10.5px] text-ink-faint leading-snug">
+                        Works with OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, or any
+                        HTTPS OpenAI-compatible chat completions API.
+                      </p>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-[11px] font-medium text-ink-muted mb-1">
@@ -833,7 +1075,12 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                   <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                     <button
                       type="button"
-                      disabled={!newApiKey.trim() || testingNewKey || savingNewKey}
+                      disabled={
+                        !newApiKey.trim() ||
+                        (newProvider === 'custom' && !newBaseUrl.trim()) ||
+                        testingNewKey ||
+                        savingNewKey
+                      }
                       onClick={() => void handleTestNewKey()}
                       className="h-9 px-3 rounded-lg bg-surface hover:bg-elevated border border-edge-strong text-xs font-medium text-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45"
                     >
@@ -846,7 +1093,13 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                     </button>
                     <button
                       type="submit"
-                      disabled={!newLabel.trim() || !newApiKey.trim() || savingNewKey || testingNewKey}
+                      disabled={
+                        !newLabel.trim() ||
+                        !newApiKey.trim() ||
+                        (newProvider === 'custom' && !newBaseUrl.trim()) ||
+                        savingNewKey ||
+                        testingNewKey
+                      }
                       className="h-9 px-4 rounded-lg bg-[#8215F5] hover:bg-[#9333FA] disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                     >
                       {savingNewKey ? (
@@ -866,8 +1119,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                   <KeyRound className="w-5 h-5 text-ink-faint mx-auto" />
                   <p className="text-xs font-medium text-ink-soft">No personal API keys saved yet</p>
                   <p className="text-[11px] text-ink-muted">
-                    Add your Gemini or OpenAI key to choose models, enable fallback, and track your
-                    own usage.
+                    Add your Gemini, OpenAI, or any custom OpenAI-compatible API key to choose
+                    models, enable fallback, and track your own usage.
                   </p>
                 </div>
               ) : (
@@ -897,42 +1150,77 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                                   className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs text-ink focus:outline-none focus:border-[#8215F5]"
                                 />
                               </div>
-                              <div>
-                                <label className="block text-[11px] text-ink-muted mb-1">
-                                  Replace key (optional)
-                                </label>
-                                <input
-                                  type="password"
-                                  value={editRotateKey}
-                                  onChange={(e) => setEditRotateKey(e.target.value)}
-                                  placeholder="Leave blank to keep current key"
-                                  autoComplete="off"
-                                  className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
-                                />
+                                <div>
+                                  <label className="block text-[11px] text-ink-muted mb-1">
+                                    Replace key (optional)
+                                  </label>
+                                  <input
+                                    type="password"
+                                    value={editRotateKey}
+                                    onChange={(e) => setEditRotateKey(e.target.value)}
+                                    placeholder="Leave blank to keep current key"
+                                    autoComplete="off"
+                                    className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                                  />
+                                </div>
+                              </div>
+                              {key.provider === 'custom' && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                  <div>
+                                    <label className="block text-[11px] text-ink-muted mb-1">
+                                      API Base URL (HTTPS)
+                                    </label>
+                                    <input
+                                      type="url"
+                                      value={editBaseUrl}
+                                      onChange={(e) => setEditBaseUrl(e.target.value)}
+                                      placeholder="https://openrouter.ai/api/v1"
+                                      className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[11px] text-ink-muted mb-1">
+                                      Default Model ID
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={editDefaultModel}
+                                      onChange={(e) => setEditDefaultModel(e.target.value)}
+                                      placeholder="e.g. deepseek-chat"
+                                      maxLength={120}
+                                      className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingKeyId(null);
+                                    setEditRotateKey('');
+                                    setEditBaseUrl('');
+                                    setEditDefaultModel('');
+                                  }}
+                                  className="h-8 px-3 rounded-lg bg-surface border border-edge text-xs text-ink-muted hover:text-ink cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    !editLabel.trim() ||
+                                    (key.provider === 'custom' && !editBaseUrl.trim()) ||
+                                    savingEdit
+                                  }
+                                  onClick={() => void handleSaveEditKey(key)}
+                                  className="h-8 px-3 rounded-lg bg-[#8215F5] hover:bg-[#9333FA] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                                >
+                                  {savingEdit && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  <span>Save changes</span>
+                                </button>
                               </div>
                             </div>
-                            <div className="flex justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingKeyId(null);
-                                  setEditRotateKey('');
-                                }}
-                                className="h-8 px-3 rounded-lg bg-surface border border-edge text-xs text-ink-muted hover:text-ink cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                disabled={!editLabel.trim() || savingEdit}
-                                onClick={() => void handleSaveEditKey(key)}
-                                className="h-8 px-3 rounded-lg bg-[#8215F5] hover:bg-[#9333FA] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-                              >
-                                {savingEdit && <Loader2 className="w-3 h-3 animate-spin" />}
-                                <span>Save changes</span>
-                              </button>
-                            </div>
-                          </div>
                         ) : (
                           <>
                             <div className="flex items-start justify-between gap-2">
@@ -950,6 +1238,21 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                                     {badge.label}
                                   </span>
                                 </div>
+                                {key.provider === 'custom' && (key.baseUrl || key.defaultModel) && (
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-ink-muted">
+                                    {formatEndpointHost(key.baseUrl) && (
+                                      <span className="inline-flex items-center gap-1 font-mono">
+                                        <Globe className="w-3 h-3 text-ink-faint shrink-0" />
+                                        {formatEndpointHost(key.baseUrl)}
+                                      </span>
+                                    )}
+                                    {key.defaultModel && (
+                                      <span className="font-mono text-ink-faint truncate max-w-[220px]">
+                                        Model: {key.defaultModel}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-faint">
                                   <span className="font-mono text-ink-muted">{key.maskedKey}</span>
                                   <span>
@@ -994,6 +1297,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                                     setEditingKeyId(key.id);
                                     setEditLabel(key.label);
                                     setEditRotateKey('');
+                                    setEditBaseUrl(key.baseUrl ?? '');
+                                    setEditDefaultModel(key.defaultModel ?? '');
                                     setConfirmDeleteKeyId(null);
                                   }}
                                   aria-label={`Edit ${key.label}`}
@@ -1084,8 +1389,8 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
               )}
 
               <p className="text-[11px] text-ink-faint">
-                Extensible architecture: ready for OpenRouter, Claude, and DeepSeek adapters in
-                future updates.
+                Supports Google Gemini, OpenAI GPT, and any OpenAI-compatible custom API provider
+                (OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, or your own HTTPS gateway).
               </p>
             </div>
           )}
@@ -1139,9 +1444,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                       onChange={(e) => {
                         const nextProvider = e.target.value as ActiveAiProviderId;
                         const nextKey = enabledKeysByProvider[nextProvider][0]?.id ?? null;
-                        const nextModel =
-                          chatModelsByProvider[nextProvider][0]?.id ??
-                          PROVIDER_META[nextProvider].defaultText;
+                        const nextModel = resolveDefaultModelForProvider(nextProvider, nextKey);
                         setDraftSettings({
                           ...draftSettings,
                           primaryProvider: nextProvider,
@@ -1153,6 +1456,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                     >
                       <option value="gemini">Google Gemini</option>
                       <option value="openai">OpenAI GPT</option>
+                      <option value="custom">Other / Custom API</option>
                     </select>
                   </div>
 
@@ -1160,12 +1464,20 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                     <label className="block text-[11px] text-ink-muted mb-1">API Key</label>
                     <select
                       value={draftSettings.primaryKeyId ?? ''}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextKeyId = e.target.value || null;
+                        const pickedCustom =
+                          draftSettings.primaryProvider === 'custom' && nextKeyId
+                            ? enabledKeysByProvider.custom.find((k) => k.id === nextKeyId)
+                            : null;
                         setDraftSettings({
                           ...draftSettings,
-                          primaryKeyId: e.target.value || null,
-                        })
-                      }
+                          primaryKeyId: nextKeyId,
+                          ...(pickedCustom?.defaultModel
+                            ? { primaryModel: pickedCustom.defaultModel }
+                            : {}),
+                        });
+                      }}
                       className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs text-ink focus:outline-none focus:border-[#8215F5] cursor-pointer"
                     >
                       <option value="">
@@ -1185,24 +1497,45 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
 
                   <div>
                     <label className="block text-[11px] text-ink-muted mb-1">Default Model</label>
-                    <select
-                      value={draftSettings.primaryModel}
-                      onChange={(e) =>
-                        setDraftSettings({ ...draftSettings, primaryModel: e.target.value })
-                      }
-                      className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs text-ink focus:outline-none focus:border-[#8215F5] cursor-pointer"
-                    >
-                      {primaryChatModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.displayName} {m.availability === 'verified' ? '(Verified)' : ''}
-                        </option>
-                      ))}
-                      {!primaryChatModels.some((m) => m.id === draftSettings.primaryModel) && (
-                        <option value={draftSettings.primaryModel}>
-                          {draftSettings.primaryModel}
-                        </option>
-                      )}
-                    </select>
+                    {draftSettings.primaryProvider === 'custom' ? (
+                      <>
+                        <input
+                          type="text"
+                          list="kova-custom-primary-models"
+                          value={draftSettings.primaryModel}
+                          onChange={(e) =>
+                            setDraftSettings({ ...draftSettings, primaryModel: e.target.value })
+                          }
+                          placeholder="e.g. deepseek-chat"
+                          maxLength={120}
+                          className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                        />
+                        <datalist id="kova-custom-primary-models">
+                          {primaryChatModels.map((m) => (
+                            <option key={m.id} value={m.id} />
+                          ))}
+                        </datalist>
+                      </>
+                    ) : (
+                      <select
+                        value={draftSettings.primaryModel}
+                        onChange={(e) =>
+                          setDraftSettings({ ...draftSettings, primaryModel: e.target.value })
+                        }
+                        className="w-full h-9 px-2.5 rounded-lg bg-surface border border-edge-strong text-xs text-ink focus:outline-none focus:border-[#8215F5] cursor-pointer"
+                      >
+                        {primaryChatModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.displayName} {m.availability === 'verified' ? '(Verified)' : ''}
+                          </option>
+                        ))}
+                        {!primaryChatModels.some((m) => m.id === draftSettings.primaryModel) && (
+                          <option value={draftSettings.primaryModel}>
+                            {draftSettings.primaryModel}
+                          </option>
+                        )}
+                      </select>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1302,6 +1635,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                             >
                               <option value="gemini">Google Gemini</option>
                               <option value="openai">OpenAI GPT</option>
+                              <option value="custom">Other / Custom API</option>
                             </select>
 
                             <select
@@ -1321,22 +1655,43 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                               ))}
                             </select>
 
-                            <select
-                              value={entry.model}
-                              onChange={(e) =>
-                                handleUpdateFallback(idx, { model: e.target.value })
-                              }
-                              className="h-8 px-2 rounded-lg bg-canvas border border-edge-strong text-xs text-ink cursor-pointer"
-                            >
-                              {entryModels.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.displayName}
-                                </option>
-                              ))}
-                              {!entryModels.some((m) => m.id === entry.model) && (
-                                <option value={entry.model}>{entry.model}</option>
-                              )}
-                            </select>
+                            {entry.provider === 'custom' ? (
+                              <>
+                                <input
+                                  type="text"
+                                  list={`kova-custom-fb-${entry.id}`}
+                                  value={entry.model}
+                                  onChange={(e) =>
+                                    handleUpdateFallback(idx, { model: e.target.value })
+                                  }
+                                  placeholder="Model ID"
+                                  maxLength={120}
+                                  className="h-8 px-2 rounded-lg bg-canvas border border-edge-strong text-xs font-mono text-ink placeholder:text-ink-faint focus:outline-none focus:border-[#8215F5]"
+                                />
+                                <datalist id={`kova-custom-fb-${entry.id}`}>
+                                  {entryModels.map((m) => (
+                                    <option key={m.id} value={m.id} />
+                                  ))}
+                                </datalist>
+                              </>
+                            ) : (
+                              <select
+                                value={entry.model}
+                                onChange={(e) =>
+                                  handleUpdateFallback(idx, { model: e.target.value })
+                                }
+                                className="h-8 px-2 rounded-lg bg-canvas border border-edge-strong text-xs text-ink cursor-pointer"
+                              >
+                                {entryModels.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.displayName}
+                                  </option>
+                                ))}
+                                {!entryModels.some((m) => m.id === entry.model) && (
+                                  <option value={entry.model}>{entry.model}</option>
+                                )}
+                              </select>
+                            )}
                           </div>
                         </div>
                       );
@@ -1364,7 +1719,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                     <select
                       value={draftSettings.voiceProvider}
                       onChange={(e) => {
-                        const nextProvider = e.target.value as ActiveAiProviderId;
+                        const nextProvider = e.target.value as VoiceAiProviderId;
                         const nextKey = enabledKeysByProvider[nextProvider][0]?.id ?? null;
                         const nextModel =
                           audioModelsByProvider[nextProvider][0]?.id ??

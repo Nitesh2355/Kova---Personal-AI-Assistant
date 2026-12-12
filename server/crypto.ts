@@ -136,7 +136,9 @@ export function maskApiKey(rawKey: string): string {
 export function sanitizeSecretText(raw: string): string {
   return raw
     .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
-    .replace(/sk-(?:proj-|live-|test-)?[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/sk-(?:proj-|or-v1-|live-|test-|ant-)?[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/\b(?:gsk|xai|nvapi|r8|hf)_[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/\bxai-[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
     .replace(/\s+/g, ' ')

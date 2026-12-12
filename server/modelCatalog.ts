@@ -1,11 +1,17 @@
-import type { ActiveAiProviderId, AiModelInfo } from '../src/shared/types.ts';
+import type { ActiveAiProviderId, AiModelInfo, VoiceAiProviderId } from '../src/shared/types.ts';
 
 export const DEFAULT_GEMINI_TEXT_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 export const DEFAULT_OPENAI_TEXT_MODEL = 'gpt-4o-mini';
 export const DEFAULT_OPENAI_TRANSCRIBE_MODEL = 'gpt-4o-mini-transcribe';
+export const DEFAULT_CUSTOM_TEXT_MODEL = 'gpt-4o-mini';
 
-export const ACTIVE_PROVIDERS: ReadonlySet<ActiveAiProviderId> = new Set(['gemini', 'openai']);
+export const ACTIVE_PROVIDERS: ReadonlySet<ActiveAiProviderId> = new Set([
+  'gemini',
+  'openai',
+  'custom',
+]);
+export const VOICE_PROVIDERS: ReadonlySet<VoiceAiProviderId> = new Set(['gemini', 'openai']);
 
 /**
  * Maintained catalog of supported Gemini and OpenAI models with explicit capability flags
@@ -137,10 +143,11 @@ export const SUPPORTED_MODEL_CATALOG: Record<ActiveAiProviderId, AiModelInfo[]> 
       pricingPer1M: null,
     },
   ],
+  custom: [],
 };
 
 export function getCatalogModels(provider: ActiveAiProviderId): AiModelInfo[] {
-  return SUPPORTED_MODEL_CATALOG[provider].map((m) => ({ ...m }));
+  return (SUPPORTED_MODEL_CATALOG[provider] ?? []).map((m) => ({ ...m }));
 }
 
 export function findCatalogModel(
@@ -247,6 +254,31 @@ export function inferModelInfo(
     };
   }
 
+  if (provider === 'custom') {
+    const isExcluded =
+      lower.includes('embedding') ||
+      lower.includes('embed-') ||
+      lower.includes('moderation') ||
+      lower.includes('dall-e') ||
+      lower.includes('tts') ||
+      lower.includes('whisper') ||
+      lower.includes('transcribe') ||
+      lower.includes('rerank');
+
+    if (isExcluded) return null;
+
+    return {
+      id,
+      provider: 'custom',
+      displayName: displayName?.trim() || id,
+      supportsChat: true,
+      supportsJson: true,
+      supportsAudio: false,
+      availability: 'verified',
+      pricingPer1M: null,
+    };
+  }
+
   return null;
 }
 
@@ -256,8 +288,21 @@ export function validateModelCapability(
   required: 'chat' | 'json' | 'audio',
 ): { valid: boolean; reason?: string } {
   const cleanId = modelId.trim();
-  if (!cleanId || cleanId.length > 100 || !/^[A-Za-z0-9._:-]+$/.test(cleanId)) {
+  const idPattern =
+    provider === 'custom' ? /^[A-Za-z0-9._:/@-]{1,120}$/ : /^[A-Za-z0-9._:-]{1,100}$/;
+
+  if (!cleanId || !idPattern.test(cleanId)) {
     return { valid: false, reason: 'Invalid model identifier.' };
+  }
+
+  if (provider === 'custom') {
+    if (required === 'audio') {
+      return {
+        valid: false,
+        reason: 'Voice transcription requires a Gemini or OpenAI audio model.',
+      };
+    }
+    return { valid: true };
   }
 
   const info = findCatalogModel(provider, cleanId) ?? inferModelInfo(provider, cleanId);
@@ -322,9 +367,11 @@ export function estimateRequestCostUsd(
 }
 
 export function getDefaultTextModelForProvider(provider: ActiveAiProviderId): string {
-  return provider === 'openai' ? DEFAULT_OPENAI_TEXT_MODEL : DEFAULT_GEMINI_TEXT_MODEL;
+  if (provider === 'openai') return DEFAULT_OPENAI_TEXT_MODEL;
+  if (provider === 'custom') return DEFAULT_CUSTOM_TEXT_MODEL;
+  return DEFAULT_GEMINI_TEXT_MODEL;
 }
 
-export function getDefaultAudioModelForProvider(provider: ActiveAiProviderId): string {
+export function getDefaultAudioModelForProvider(provider: VoiceAiProviderId): string {
   return provider === 'openai' ? DEFAULT_OPENAI_TRANSCRIBE_MODEL : DEFAULT_GEMINI_TRANSCRIBE_MODEL;
 }

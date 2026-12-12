@@ -13,6 +13,7 @@ import type {
   Item,
   MaskedAiProviderKey,
   ProductivityMetrics,
+  VoiceAiProviderId,
   VoiceInterpretationResult,
   VoiceLanguage,
   WeeklyReviewReport,
@@ -458,11 +459,15 @@ export const aiSettingsApi = {
   async testKey(params: {
     provider: ActiveAiProviderId;
     apiKey: string;
+    baseUrl?: string;
+    defaultModel?: string;
   }): Promise<{ test: AiKeyTestResult }> {
     return requestAi<{ test: AiKeyTestResult }>('POST', '/api/ai/keys', {
       action: 'test',
       provider: params.provider,
       apiKey: params.apiKey,
+      ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
+      ...(params.defaultModel !== undefined ? { defaultModel: params.defaultModel } : {}),
     });
   },
 
@@ -477,6 +482,8 @@ export const aiSettingsApi = {
     provider: ActiveAiProviderId;
     label: string;
     apiKey: string;
+    baseUrl?: string;
+    defaultModel?: string;
     verifyBeforeSave?: boolean;
   }): Promise<{ key: MaskedAiProviderKey }> {
     return requestAi<{ key: MaskedAiProviderKey }>('POST', '/api/ai/keys', {
@@ -484,6 +491,8 @@ export const aiSettingsApi = {
       provider: params.provider,
       label: params.label,
       apiKey: params.apiKey,
+      ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
+      ...(params.defaultModel !== undefined ? { defaultModel: params.defaultModel } : {}),
       verifyBeforeSave: params.verifyBeforeSave ?? true,
     });
   },
@@ -493,6 +502,8 @@ export const aiSettingsApi = {
     label?: string;
     enabled?: boolean;
     apiKey?: string;
+    baseUrl?: string;
+    defaultModel?: string;
     verifyBeforeSave?: boolean;
   }): Promise<{ key: MaskedAiProviderKey }> {
     return requestAi<{ key: MaskedAiProviderKey }>('PATCH', '/api/ai/keys', {
@@ -500,6 +511,8 @@ export const aiSettingsApi = {
       ...(params.label !== undefined ? { label: params.label } : {}),
       ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
       ...(params.apiKey !== undefined ? { apiKey: params.apiKey } : {}),
+      ...(params.baseUrl !== undefined ? { baseUrl: params.baseUrl } : {}),
+      ...(params.defaultModel !== undefined ? { defaultModel: params.defaultModel } : {}),
       ...(params.verifyBeforeSave !== undefined
         ? { verifyBeforeSave: params.verifyBeforeSave }
         : {}),
@@ -515,7 +528,7 @@ export const aiSettingsApi = {
     primaryKeyId: string | null;
     primaryModel: string;
     fallbackChain: AiFallbackEntry[];
-    voiceProvider: ActiveAiProviderId;
+    voiceProvider: VoiceAiProviderId;
     voiceKeyId: string | null;
     voiceModel: string;
     allowLegacyFallback: boolean;
@@ -526,6 +539,8 @@ export const aiSettingsApi = {
   async listModels(params: {
     provider: ActiveAiProviderId;
     keyId?: string | null;
+    baseUrl?: string;
+    defaultModel?: string;
   }): Promise<{ provider: ActiveAiProviderId; models: AiModelInfo[]; source: 'live' | 'catalog' }> {
     return requestAi<{
       provider: ActiveAiProviderId;
@@ -534,6 +549,8 @@ export const aiSettingsApi = {
     }>('POST', '/api/ai/models', {
       provider: params.provider,
       ...(params.keyId ? { keyId: params.keyId } : {}),
+      ...(params.baseUrl ? { baseUrl: params.baseUrl } : {}),
+      ...(params.defaultModel ? { defaultModel: params.defaultModel } : {}),
     });
   },
 };

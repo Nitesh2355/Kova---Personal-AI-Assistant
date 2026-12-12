@@ -10,6 +10,7 @@ import type {
   AiProviderSettings,
   AiUsageRecord,
   MaskedAiProviderKey,
+  VoiceAiProviderId,
 } from '../src/shared/types.ts';
 import {
   executeWithFallback,
@@ -47,6 +48,8 @@ interface KeyRow {
   provider: string;
   label: string;
   masked_key: string;
+  base_url?: string | null;
+  default_model?: string | null;
   encrypted_key?: string;
   iv?: string;
   auth_tag?: string;
@@ -113,7 +116,7 @@ const MAX_FALLBACK_ENTRIES = 6;
 const CORE_KEY_COLUMNS =
   'id, user_id, provider, label, masked_key, enabled, status, last_tested_at, last_used_at, last_error, created_at, updated_at';
 const EXTENDED_KEY_COLUMNS =
-  'id, user_id, provider, label, masked_key, enabled, status, last_tested_at, last_test_valid, last_test_message, last_used_at, last_error, last_error_at, last_error_category, cooldown_until, created_at, updated_at';
+  'id, user_id, provider, label, masked_key, base_url, default_model, enabled, status, last_tested_at, last_test_valid, last_test_message, last_used_at, last_error, last_error_at, last_error_category, cooldown_until, created_at, updated_at';
 
 /**
  * Process-local runtime health & cooldown cache.
@@ -124,8 +127,19 @@ const EXTENDED_KEY_COLUMNS =
 const runtimeKeyHealthCache = new Map<string, RuntimeKeyHealth>();
 let extendedSchemaAvailable: boolean | null = null;
 
+function isCustomProviderMigrationNeededError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const msg = error.message || '';
+  return (
+    msg.includes('ai_provider_keys_provider_check') ||
+    msg.includes('ai_provider_settings_primary_provider_check') ||
+    msg.includes('ai_usage_stats_provider_check')
+  );
+}
+
 function isSchemaMismatchError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
+  if (isCustomProviderMigrationNeededError(error)) return false;
   return (
     error.code === '42703' || // PostgreSQL undefined_column
     error.code === '23514' || // PostgreSQL check_violation (old status enum)
@@ -236,6 +250,12 @@ export function isMissingTableError(error: { code?: string; message?: string } |
 }
 
 function asActiveProvider(raw: unknown): ActiveAiProviderId {
+  if (raw === 'openai') return 'openai';
+  if (raw === 'custom') return 'custom';
+  return 'gemini';
+}
+
+function asVoiceProvider(raw: unknown): VoiceAiProviderId {
   return raw === 'openai' ? 'openai' : 'gemini';
 }
 
@@ -295,6 +315,8 @@ function mapMaskedKey(row: KeyRow, nowMs = Date.now()): MaskedAiProviderKey {
     provider: asActiveProvider(row.provider),
     label: row.label,
     maskedKey: row.masked_key,
+    baseUrl: row.base_url ?? null,
+    defaultModel: row.default_model ?? null,
     enabled: Boolean(row.enabled),
     status: effectiveStatus,
     lastTestedAt:
@@ -367,7 +389,7 @@ export function getDefaultProviderSettings(): AiProviderSettings {
 function mapSettings(row: SettingsRow | null): AiProviderSettings {
   if (!row) return getDefaultProviderSettings();
   const primaryProvider = asActiveProvider(row.primary_provider);
-  const voiceProvider = asActiveProvider(row.voice_provider);
+  const voiceProvider = asVoiceProvider(row.voice_provider);
   return {
     primaryProvider,
     primaryKeyId: row.primary_key_id ?? null,
@@ -458,6 +480,8 @@ async function updateKeyRowSafely(
     const legacy: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(fullPatch)) {
       if (
+        k === 'base_url' ||
+        k === 'default_model' ||
         k === 'last_test_valid' ||
         k === 'last_test_message' ||
         k === 'last_error_at' ||
@@ -520,6 +544,7 @@ export async function getManagerState(
   const catalogModels = {
     gemini: getCatalogModels('gemini'),
     openai: getCatalogModels('openai'),
+    custom: getCatalogModels('custom'),
   };
 
   if (
@@ -562,6 +587,8 @@ export async function createEncryptedKey(
     provider: ActiveAiProviderId;
     label: string;
     apiKey: string;
+    baseUrl?: string | null;
+    defaultModel?: string | null;
     status?: AiKeyStatus;
     lastTestedAt?: string | null;
     lastTestValid?: boolean | null;
@@ -613,6 +640,8 @@ export async function createEncryptedKey(
       .from('ai_provider_keys')
       .insert({
         ...corePayload,
+        base_url: params.provider === 'custom' ? (params.baseUrl ?? null) : null,
+        default_model: params.provider === 'custom' ? (params.defaultModel ?? null) : null,
         status,
         last_test_valid: params.lastTestValid ?? null,
         last_test_message: sanitizedTestMsg,
@@ -623,11 +652,24 @@ export async function createEncryptedKey(
     if (!extRes.error && extRes.data) {
       extendedSchemaAvailable = true;
       createdRow = extRes.data as unknown as KeyRow;
+    } else if (isCustomProviderMigrationNeededError(extRes.error)) {
+      throw new Error(
+        'Run supabase/migrations/20261212_custom_openai_compatible_provider.sql in Supabase SQL Editor to enable Other / Custom API keys.',
+      );
     } else if (isSchemaMismatchError(extRes.error)) {
       extendedSchemaAvailable = false;
+      if (params.provider === 'custom') {
+        throw new Error(
+          'Run supabase/migrations/20261212_custom_openai_compatible_provider.sql in Supabase SQL Editor to enable Other / Custom API keys.',
+        );
+      }
     } else {
       throw new Error(extRes.error?.message || 'Could not save encrypted API key.');
     }
+  } else if (params.provider === 'custom') {
+    throw new Error(
+      'Run supabase/migrations/20261212_custom_openai_compatible_provider.sql in Supabase SQL Editor to enable Other / Custom API keys.',
+    );
   }
 
   if (!createdRow) {
@@ -637,6 +679,11 @@ export async function createEncryptedKey(
       .select(CORE_KEY_COLUMNS)
       .single();
     if (coreRes.error || !coreRes.data) {
+      if (isCustomProviderMigrationNeededError(coreRes.error)) {
+        throw new Error(
+          'Run supabase/migrations/20261212_custom_openai_compatible_provider.sql in Supabase SQL Editor to enable Other / Custom API keys.',
+        );
+      }
       throw new Error(coreRes.error?.message || 'Could not save encrypted API key.');
     }
     createdRow = coreRes.data as unknown as KeyRow;
@@ -663,6 +710,8 @@ export async function updateEncryptedKey(
   patch: {
     label?: string;
     apiKey?: string;
+    baseUrl?: string | null;
+    defaultModel?: string | null;
     enabled?: boolean;
     status?: AiKeyStatus;
     lastTestedAt?: string | null;
@@ -687,6 +736,20 @@ export async function updateEncryptedKey(
     const clean = patch.label.trim().slice(0, 64);
     if (!clean) throw new Error('Key label cannot be empty.');
     dbPatch.label = clean;
+  }
+
+  if (patch.baseUrl !== undefined && provider === 'custom') {
+    dbPatch.base_url = patch.baseUrl;
+    dbPatch.cooldown_until = null;
+    dbPatch.last_error_category = null;
+    dbPatch.last_error_at = null;
+    cachePatch.cooldownUntil = null;
+    cachePatch.lastErrorCategory = null;
+    cachePatch.lastErrorAt = null;
+  }
+
+  if (patch.defaultModel !== undefined && provider === 'custom') {
+    dbPatch.default_model = patch.defaultModel;
   }
 
   if (patch.apiKey !== undefined) {
@@ -887,18 +950,18 @@ export async function decryptOwnedKeyForServerUse(
   sb: SupabaseClient,
   userId: string,
   keyId: string,
-): Promise<{ provider: ActiveAiProviderId; apiKey: string; label: string }> {
-  const { data, error } = await sb
-    .from('ai_provider_keys')
-    .select('id, provider, label, encrypted_key, iv, auth_tag')
-    .eq('id', keyId)
-    .eq('user_id', userId)
-    .maybeSingle();
+): Promise<{
+  provider: ActiveAiProviderId;
+  apiKey: string;
+  label: string;
+  baseUrl: string | null;
+  defaultModel: string | null;
+}> {
+  const res = await selectUserKeyRows(sb, userId, { keyId, includeSecrets: true });
+  if (res.error) throw new Error(res.error.message || 'Could not retrieve stored key.');
+  const row = res.data[0];
+  if (!row) throw new Error('API key not found.');
 
-  if (error) throw new Error(error.message || 'Could not retrieve stored key.');
-  if (!data) throw new Error('API key not found.');
-
-  const row = data as KeyRow;
   const provider = asActiveProvider(row.provider);
   const apiKey = decryptApiKey(
     {
@@ -908,7 +971,13 @@ export async function decryptOwnedKeyForServerUse(
     },
     makeAad(userId, provider),
   );
-  return { provider, apiKey, label: row.label };
+  return {
+    provider,
+    apiKey,
+    label: row.label,
+    baseUrl: row.base_url ?? null,
+    defaultModel: row.default_model ?? null,
+  };
 }
 
 export async function saveUserProviderSettings(
@@ -919,7 +988,7 @@ export async function saveUserProviderSettings(
     primaryKeyId: string | null;
     primaryModel: string;
     fallbackChain: AiFallbackEntry[];
-    voiceProvider: ActiveAiProviderId;
+    voiceProvider: VoiceAiProviderId;
     voiceKeyId: string | null;
     voiceModel: string;
     allowLegacyFallback: boolean;
@@ -991,6 +1060,11 @@ export async function saveUserProviderSettings(
     .single();
 
   if (error || !data) {
+    if (isCustomProviderMigrationNeededError(error)) {
+      throw new Error(
+        'Run supabase/migrations/20261212_custom_openai_compatible_provider.sql in Supabase SQL Editor to select a Custom provider as primary.',
+      );
+    }
     throw new Error(error?.message || 'Could not save AI provider settings.');
   }
 
@@ -1027,7 +1101,7 @@ export function orderCandidatesWithCooldown(
       .update(entry.candidate.apiKey)
       .digest('hex')
       .slice(0, 16);
-    const sig = `${entry.candidate.provider}|${keyFingerprint}|${entry.candidate.model}`;
+    const sig = `${entry.candidate.provider}|${entry.candidate.baseUrl ?? ''}|${keyFingerprint}|${entry.candidate.model}`;
     if (seen.has(sig)) continue;
     seen.add(sig);
 
@@ -1113,6 +1187,7 @@ async function resolveExecutionCandidates(
     model: string,
   ): RoutableCandidateEntry | null => {
     if (!row || !row.encrypted_key || !row.iv || !row.auth_tag) return null;
+    if (provider === 'custom' && !row.base_url) return null;
     if (!isEncryptionConfigured()) return null;
     try {
       const apiKey = decryptApiKey(
@@ -1129,6 +1204,7 @@ async function resolveExecutionCandidates(
           provider,
           model,
           apiKey,
+          baseUrl: provider === 'custom' ? (row.base_url ?? null) : null,
           keyId: row.id,
           label: row.label,
         },
@@ -1142,11 +1218,15 @@ async function resolveExecutionCandidates(
 
   if (mode === 'text') {
     // 1. Primary configured provider + capability-validated model
+    const primaryKeyRow = pickKeyRow(settings.primaryProvider, settings.primaryKeyId);
     const primaryModel = validateModelCapability(settings.primaryProvider, settings.primaryModel, 'chat')
       .valid
       ? settings.primaryModel
-      : getDefaultTextModelForProvider(settings.primaryProvider);
-    const primaryKeyRow = pickKeyRow(settings.primaryProvider, settings.primaryKeyId);
+      : settings.primaryProvider === 'custom' &&
+          primaryKeyRow?.default_model &&
+          validateModelCapability('custom', primaryKeyRow.default_model, 'chat').valid
+        ? primaryKeyRow.default_model
+        : getDefaultTextModelForProvider(settings.primaryProvider);
     const primaryEntry = tryDecryptEntry(primaryKeyRow, settings.primaryProvider, primaryModel);
     if (primaryEntry) {
       rawEntries.push(primaryEntry);
@@ -1155,9 +1235,16 @@ async function resolveExecutionCandidates(
     // 2. User-configured backup fallback chain in exact priority order
     for (const entry of settings.fallbackChain) {
       if (!entry.enabled) continue;
-      if (!validateModelCapability(entry.provider, entry.model, 'chat').valid) continue;
       const keyRow = pickKeyRow(entry.provider, entry.keyId);
-      const resolved = tryDecryptEntry(keyRow, entry.provider, entry.model);
+      const resolvedModel = validateModelCapability(entry.provider, entry.model, 'chat').valid
+        ? entry.model
+        : entry.provider === 'custom' &&
+            keyRow?.default_model &&
+            validateModelCapability('custom', keyRow.default_model, 'chat').valid
+          ? keyRow.default_model
+          : null;
+      if (!resolvedModel) continue;
+      const resolved = tryDecryptEntry(keyRow, entry.provider, resolvedModel);
       if (resolved) {
         rawEntries.push(resolved);
       }
@@ -1180,7 +1267,7 @@ async function resolveExecutionCandidates(
       });
     }
   } else {
-    // Audio transcription route: ONLY audio-capable providers/models
+    // Audio transcription route: ONLY audio-capable providers/models (Gemini / OpenAI)
     const voiceKeyRow = pickKeyRow(settings.voiceProvider, settings.voiceKeyId);
     const voiceModel = validateModelCapability(settings.voiceProvider, settings.voiceModel, 'audio')
       .valid
@@ -1192,7 +1279,7 @@ async function resolveExecutionCandidates(
     }
 
     // Secondary user key on the alternate audio-capable provider
-    const altProvider: ActiveAiProviderId = settings.voiceProvider === 'gemini' ? 'openai' : 'gemini';
+    const altProvider: VoiceAiProviderId = settings.voiceProvider === 'gemini' ? 'openai' : 'gemini';
     const altKeyRow = pickKeyRow(altProvider, null);
     const altVoice = tryDecryptEntry(
       altKeyRow,

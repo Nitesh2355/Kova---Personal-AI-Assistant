@@ -279,8 +279,9 @@ export interface ProductivityMetrics {
 // Multi-Provider AI & Encrypted API Key Manager Types
 // =========================================================================
 
-export type AiProviderId = 'gemini' | 'openai' | 'openrouter' | 'anthropic' | 'deepseek';
-export type ActiveAiProviderId = 'gemini' | 'openai';
+export type AiProviderId = 'gemini' | 'openai' | 'openrouter' | 'anthropic' | 'deepseek' | 'custom';
+export type ActiveAiProviderId = 'gemini' | 'openai' | 'custom';
+export type VoiceAiProviderId = 'gemini' | 'openai';
 
 export type AiKeyStatus =
   | 'connected'
@@ -308,6 +309,8 @@ export interface MaskedAiProviderKey {
   provider: ActiveAiProviderId;
   label: string;
   maskedKey: string;
+  baseUrl?: string | null;
+  defaultModel?: string | null;
   enabled: boolean;
   status: AiKeyStatus;
   lastTestedAt: string | null;
@@ -335,7 +338,7 @@ export interface AiProviderSettings {
   primaryKeyId: string | null;
   primaryModel: string;
   fallbackChain: AiFallbackEntry[];
-  voiceProvider: ActiveAiProviderId;
+  voiceProvider: VoiceAiProviderId;
   voiceKeyId: string | null;
   voiceModel: string;
   allowLegacyFallback: boolean;
