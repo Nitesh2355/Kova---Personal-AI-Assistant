@@ -109,29 +109,112 @@ function formatRelativeTimestamp(iso: string): string {
   }
 }
 
+function renderInlineMarkdown(text: string, keyPrefix: string) {
+  const tokenPattern = /(\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|\x60[^\x60]+\x60|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let tokenIndex = 0;
+
+  while ((match = tokenPattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    const key = `${keyPrefix}-inline-${tokenIndex++}`;
+    if (token.startsWith('**') || token.startsWith('__')) {
+      nodes.push(<strong key={key} className="font-semibold">{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith('*') || token.startsWith('_')) {
+      nodes.push(<em key={key}>{token.slice(1, -1)}</em>);
+    } else if (token.startsWith('`')) {
+      nodes.push(<code key={key} className="px-1 py-0.5 rounded bg-black/5 dark:bg-white/10 font-mono text-[0.92em] break-words">{token.slice(1, -1)}</code>);
+    } else {
+      const link = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      if (link) {
+        nodes.push(<a key={key} href={link[2]} target="_blank" rel="noopener noreferrer" className="text-[#8215F5] underline underline-offset-2 break-all">{link[1]}</a>);
+      } else {
+        nodes.push(token);
+      }
+    }
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
+  return nodes;
+}
+
 function renderFormattedReply(content: string) {
-  const lines = content.split('\n');
-  return (
-    <div className="space-y-1.5 text-[13px] leading-relaxed">
-      {lines.map((rawLine, idx) => {
-        const line = rawLine.trim();
-        if (!line) return <div key={idx} className="h-1" />;
-        const bulletMatch = line.match(/^[-*•]\s+(.*)$/);
-        if (bulletMatch) {
-          return (
-            <div key={idx} className="flex items-start gap-2">
-              <span
-                aria-hidden="true"
-                className="w-1.5 h-1.5 rounded-full bg-[#8215F5] shrink-0 mt-1.5"
-              />
-              <span className="flex-1">{bulletMatch[1]}</span>
-            </div>
-          );
-        }
-        return <p key={idx}>{line}</p>;
-      })}
-    </div>
-  );
+  const lines = content.replace(/\r\n?/g, '\n').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    const raw = lines[index];
+    const line = raw.trim();
+
+    if (!line) {
+      index += 1;
+      continue;
+    }
+
+    if (line.startsWith('```')) {
+      const codeLines: string[] = [];
+      index += 1;
+      while (index < lines.length && !lines[index].trim().startsWith('```')) {
+        codeLines.push(lines[index]);
+        index += 1;
+      }
+      if (index < lines.length) index += 1;
+      blocks.push(
+        <pre key={`block-${index}`} className="max-w-full overflow-x-auto rounded-lg bg-black/5 dark:bg-white/10 p-3 text-xs leading-relaxed font-mono whitespace-pre"><code>{codeLines.join('\n')}</code></pre>,
+      );
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,3})\s+(.+)$/);
+    if (heading) {
+      const level = heading[1].length;
+      const className = level === 1 ? 'text-base font-bold' : level === 2 ? 'text-[15px] font-semibold' : 'text-sm font-semibold';
+      blocks.push(<p key={`block-${index}`} className={className}>{renderInlineMarkdown(heading[2], `h-${index}`)}</p>);
+      index += 1;
+      continue;
+    }
+
+    if (/^([-*_])\1\1+$/.test(line)) {
+      blocks.push(<hr key={`block-${index}`} className="border-edge my-2" />);
+      index += 1;
+      continue;
+    }
+
+    const isUnordered = /^[-*•]\s+/.test(line);
+    const isOrdered = /^\d+[.)]\s+/.test(line);
+    if (isUnordered || isOrdered) {
+      const items: React.ReactNode[] = [];
+      const listKey = index;
+      while (index < lines.length) {
+        const itemLine = lines[index].trim();
+        const itemMatch = isUnordered
+          ? itemLine.match(/^[-*•]\s+(.*)$/)
+          : itemLine.match(/^\d+[.)]\s+(.*)$/);
+        if (!itemMatch) break;
+        items.push(<li key={`item-${index}`}>{renderInlineMarkdown(itemMatch[1], `li-${index}`)}</li>);
+        index += 1;
+      }
+      const ListTag = isOrdered ? 'ol' : 'ul';
+      blocks.push(<ListTag key={`block-${listKey}`} className={isOrdered ? 'list-decimal pl-5 space-y-1' : 'list-disc pl-5 marker:text-[#8215F5] space-y-1'}>{items}</ListTag>);
+      continue;
+    }
+
+    const paragraphLines = [line];
+    index += 1;
+    while (index < lines.length && lines[index].trim() && !/^(#{1,3})\s+/.test(lines[index].trim()) && !/^[-*•]\s+/.test(lines[index].trim()) && !/^\d+[.)]\s+/.test(lines[index].trim()) && !lines[index].trim().startsWith('```')) {
+      paragraphLines.push(lines[index].trim());
+      index += 1;
+    }
+    blocks.push(<p key={`block-${index}`} className="whitespace-pre-wrap break-words">{renderInlineMarkdown(paragraphLines.join(' '), `p-${index}`)}</p>);
+  }
+
+  return <div className="space-y-2 text-[13px] leading-relaxed [&_pre]:max-w-full [&_a]:break-all">{blocks}</div>;
 }
 
 export function AiAssistantModal({
