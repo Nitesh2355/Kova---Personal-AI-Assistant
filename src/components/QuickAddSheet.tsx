@@ -36,6 +36,7 @@ import type {
 } from '../shared/types.ts';
 import { CATEGORY_ICON_OPTIONS, CategoryIcon } from './CategoryIcon.tsx';
 import { DateTimePickerField } from './DateTimePickerField.tsx';
+import { VoiceRecorderBar } from './VoiceRecorderBar.tsx';
 
 interface QuickAddSheetProps {
   open: boolean;
@@ -590,69 +591,22 @@ export function QuickAddSheet({
               )}
             </div>
 
-            {/* Active Voice Status / Live Transcript / Clarification */}
-            {!editingItem && (voice.isListening || voiceBusy || voice.error || clarification) && (
+            {/* Active Voice Recorder / Live Transcript / Clarification */}
+            {!editingItem && (
               <div className="mt-2.5 space-y-2">
-                {(voice.isListening || voiceBusy) && (
-                  <div className="rounded-xl bg-[#8215F5]/12 border border-[#8215F5]/35 px-3.5 py-2.5">
-                    {voice.isListening ? (
-                      <>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-medium text-ink">
-                            {voice.stage === 'requesting'
-                              ? 'Requesting microphone…'
-                              : 'Listening… tap stop when done'}
-                          </span>
-                          <div className="flex items-center gap-1 h-4" aria-hidden="true">
-                            {[0.5, 0.85, 1, 0.75, 0.55].map((weight, i) => {
-                              const dynamicH = Math.max(
-                                25,
-                                Math.min(100, (0.35 + voice.audioLevel * 0.9) * weight * 100),
-                              );
-                              return (
-                                <span
-                                  key={i}
-                                  className={`w-1 rounded-full bg-accent-soft transition-all duration-75 ${
-                                    voice.audioLevel < 0.05 ? 'animate-voice-bar' : ''
-                                  }`}
-                                  style={{
-                                    height: `${dynamicH}%`,
-                                    animationDelay: `${i * 0.12}s`,
-                                  }}
-                                />
-                              );
-                            })}
-                          </div>
-                        </div>
-                        <p className="mt-1 text-xs text-accent-soft min-h-[16px] break-words">
-                          {voice.liveTranscript ||
-                            (voice.activeEngine === 'gemini_audio'
-                              ? 'Recording audio in English, Hindi, or Hinglish…'
-                              : 'Speak naturally - English, Hindi, or Hinglish')}
-                        </p>
-                      </>
-                    ) : (
-                      <>
-                        <p className="text-xs font-medium text-ink">
-                          {voice.stage === 'transcribing'
-                            ? 'Transcribing speech…'
-                            : 'Understanding your command…'}
-                        </p>
-                        {voice.liveTranscript && (
-                          <p className="mt-0.5 text-xs text-ink-muted truncate">
-                            “{voice.liveTranscript}”
-                          </p>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {voice.error && (
-                  <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
-                    {voice.error}
-                  </p>
-                )}
+                <VoiceRecorderBar
+                  stage={voice.stage}
+                  liveTranscript={voice.liveTranscript}
+                  audioLevel={voice.audioLevel}
+                  elapsedSeconds={voice.elapsedSeconds}
+                  activeEngine={voice.activeEngine}
+                  error={voice.error}
+                  externalBusyLabel={aiBusy ? 'Understanding your command…' : null}
+                  onStop={voice.stopListening}
+                  onCancel={voice.cancelListening}
+                  onRetry={() => void voice.startListening()}
+                  onDismissError={voice.dismissError}
+                />
 
                 {clarification && (
                   <div className="rounded-xl bg-[#8215F5]/12 border border-[#8215F5]/30 px-3 py-2.5 text-xs text-ink">

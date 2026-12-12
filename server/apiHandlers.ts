@@ -10,10 +10,18 @@ import {
   transcribeMultilingualAudio,
   type ChatTurnInput,
   type PromptCategory,
+  type PromptEvent,
   type PromptHabit,
   type PromptItem,
   type PromptProductivitySummary,
 } from './ai.ts';
+import {
+  buildValidatedActionProposalBundle,
+  executeApprovedActionBundle,
+  type WorkspaceCategorySnapshot,
+  type WorkspaceEventSnapshot,
+  type WorkspaceItemSnapshot,
+} from './aiActions.ts';
 import {
   AiServiceError,
   GEMINI_TEXT_MODEL,
@@ -43,9 +51,12 @@ import {
 } from './modelCatalog.ts';
 import type {
   ActiveAiProviderId,
+  AiActionProposalBundle,
   AiFallbackEntry,
   AiKeyStatus,
   AiRecommendation,
+  CategoryIconName,
+  EventReminderPreset,
   ItemStatus,
   ItemType,
   RecommendationAction,
@@ -54,6 +65,7 @@ import type {
   VoiceAiProviderId,
   VoiceLanguage,
 } from '../src/shared/types.ts';
+import { sanitizeEventLinks } from '../src/shared/urlValidation.ts';
 
 /**
  * Runtime-neutral request/response contracts compatible with both:
@@ -724,6 +736,44 @@ function sanitizeItems(raw: unknown, limit = 120): PromptItem[] {
   return out;
 }
 
+function sanitizeEvents(raw: unknown, limit = 80): PromptEvent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PromptEvent[] = [];
+  for (const entry of raw.slice(0, limit)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.id !== 'string' || typeof obj.title !== 'string' || typeof obj.eventDate !== 'string') {
+      continue;
+    }
+    const id = obj.id.trim().slice(0, 80);
+    const title = obj.title.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+    const eventDate = obj.eventDate.trim().slice(0, 10);
+    if (!id || !title || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) continue;
+    out.push({
+      id,
+      title,
+      location: typeof obj.location === 'string' ? obj.location.trim().slice(0, 240) : '',
+      eventDate,
+      eventTime:
+        typeof obj.eventTime === 'string' && /^\d{1,2}:\d{2}/.test(obj.eventTime.trim())
+          ? obj.eventTime.trim().slice(0, 5)
+          : null,
+      reminderEnabled: Boolean(obj.reminderEnabled),
+      reminderPreset: typeof obj.reminderPreset === 'string' ? obj.reminderPreset.slice(0, 20) : 'none',
+      reminderAt:
+        typeof obj.reminderAt === 'string' && !Number.isNaN(Date.parse(obj.reminderAt))
+          ? obj.reminderAt.slice(0, 64)
+          : null,
+      description:
+        typeof obj.description === 'string'
+          ? obj.description.replace(/[\r\n]+/g, ' ').trim().slice(0, 240)
+          : '',
+      links: sanitizeEventLinks(obj.links),
+    });
+  }
+  return out;
+}
+
 function sanitizeHabits(raw: unknown): PromptHabit[] {
   if (!Array.isArray(raw)) return [];
   const out: PromptHabit[] = [];
@@ -997,6 +1047,11 @@ export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<v
       return;
     }
 
+    const tz = sanitizeTimezone(body.timezone);
+    const reqCategories = sanitizeCategories(body.categories);
+    const reqItems = sanitizeItems(body.items, 120);
+    const reqEvents = sanitizeEvents(body.events, 80);
+
     const runner = createUserAiRunner(ctx.supabase, ctx.userId);
     const result = await chatWithKovaAssistant(
       {
@@ -1009,10 +1064,11 @@ export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<v
         olderMessagesToSummarize: sanitizeOlderMessages(body.olderMessagesToSummarize),
         displayName:
           typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : undefined,
-        timezone: sanitizeTimezone(body.timezone),
+        timezone: tz,
         voiceLanguage: sanitizeVoiceLanguage(body.voiceLanguage),
-        categories: sanitizeCategories(body.categories),
-        items: sanitizeItems(body.items, 120),
+        categories: reqCategories,
+        items: reqItems,
+        events: reqEvents,
         habits: sanitizeHabits(body.habits),
         productivity: sanitizeProductivity(body.productivity),
         weeklyReviewContext:
@@ -1024,10 +1080,155 @@ export async function handleAiChat(req: ApiRequest, res: ApiResponse): Promise<v
       runner,
     );
 
+    let actionProposal: AiActionProposalBundle | null = null;
+    if (result.rawProposedActions.length > 0) {
+      // Load authoritative owned records from Supabase (RLS-enforced) so diffs and targets
+      // are always grounded in verified database truth before signing the approval bundle.
+      const [catRes, itemRes, evRes] = await Promise.all([
+        ctx.supabase
+          .from('categories')
+          .select('id, name, icon, color, is_system_inbox')
+          .eq('user_id', ctx.userId),
+        ctx.supabase
+          .from('items')
+          .select('id, title, description, item_type, status, category_id, is_favourite, due_at, has_explicit_time')
+          .eq('user_id', ctx.userId)
+          .limit(300),
+        ctx.supabase
+          .from('events')
+          .select(
+            'id, title, location, event_date, event_time, reminder_enabled, reminder_preset, reminder_at, description, links',
+          )
+          .eq('user_id', ctx.userId)
+          .limit(200),
+      ]);
+
+      const authoritativeCategories: WorkspaceCategorySnapshot[] =
+        !catRes.error && Array.isArray(catRes.data)
+          ? (catRes.data as Array<Record<string, unknown>>).map((c) => ({
+              id: String(c.id),
+              name: String(c.name),
+              icon: c.icon as CategoryIconName | undefined,
+              color: typeof c.color === 'string' ? c.color : undefined,
+              isSystemInbox: Boolean(c.is_system_inbox),
+            }))
+          : reqCategories.map((c) => ({
+              id: c.id,
+              name: c.name,
+              icon: c.icon as CategoryIconName | undefined,
+              color: c.color,
+              isSystemInbox: c.isSystemInbox,
+            }));
+
+      const authoritativeItems: WorkspaceItemSnapshot[] =
+        !itemRes.error && Array.isArray(itemRes.data)
+          ? (itemRes.data as Array<Record<string, unknown>>).map((i) => ({
+              id: String(i.id),
+              title: String(i.title),
+              description: typeof i.description === 'string' ? i.description : '',
+              itemType: (i.item_type as ItemType) || 'task',
+              status: (i.status as ItemStatus) || 'pending',
+              categoryId: String(i.category_id || ''),
+              isFavourite: Boolean(i.is_favourite),
+              dueAt: typeof i.due_at === 'string' ? i.due_at : null,
+              hasExplicitTime: Boolean(i.has_explicit_time),
+            }))
+          : reqItems;
+
+      const authoritativeEvents: WorkspaceEventSnapshot[] =
+        !evRes.error && Array.isArray(evRes.data)
+          ? (evRes.data as Array<Record<string, unknown>>).map((e) => ({
+              id: String(e.id),
+              title: String(e.title),
+              location: typeof e.location === 'string' ? e.location : '',
+              eventDate: String(e.event_date),
+              eventTime: typeof e.event_time === 'string' ? e.event_time.slice(0, 5) : null,
+              reminderEnabled: Boolean(e.reminder_enabled),
+              reminderPreset: (e.reminder_preset as EventReminderPreset) || 'none',
+              reminderAt: typeof e.reminder_at === 'string' ? e.reminder_at : null,
+              description: typeof e.description === 'string' ? e.description : '',
+              links: sanitizeEventLinks(e.links),
+            }))
+          : reqEvents.map((e) => ({
+              ...e,
+              reminderPreset: (e.reminderPreset as EventReminderPreset) || 'none',
+            }));
+
+      actionProposal = buildValidatedActionProposalBundle({
+        userId: ctx.userId,
+        rawActions: result.rawProposedActions,
+        categories: authoritativeCategories,
+        items: authoritativeItems,
+        events: authoritativeEvents,
+        timezone: tz,
+      });
+    }
+
     const meta = runner.getLastExecution?.();
-    sendJson(res, 200, { ...result, ...(meta ? meta : {}) });
+    sendJson(res, 200, {
+      reply: result.reply,
+      ...(result.updatedSummary ? { updatedSummary: result.updatedSummary } : {}),
+      actionProposal,
+      ...(meta ? meta : {}),
+    });
   } catch (err: unknown) {
     respondAiError(res, ctx, err, 'Kova AI could not reply right now. Please try again.');
+  }
+}
+
+export async function handleAiActionsExecute(req: ApiRequest, res: ApiResponse): Promise<void> {
+  const ctx = await authenticateAndGuard(
+    req,
+    res,
+    MAX_TEXT_BODY_BYTES,
+    '/api/ai/actions/execute',
+    'action-executor',
+    ['POST'],
+  );
+  if (!ctx) return;
+
+  try {
+    const body = ctx.body;
+    const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : '';
+    const expiresAt = typeof body.expiresAt === 'string' ? body.expiresAt.trim() : '';
+    const approvalToken = typeof body.approvalToken === 'string' ? body.approvalToken.trim() : '';
+    const actions = Array.isArray(body.actions)
+      ? (body.actions as AiActionProposalBundle['actions'])
+      : [];
+    const approvedActionIds = Array.isArray(body.approvedActionIds)
+      ? body.approvedActionIds.filter((id): id is string => typeof id === 'string')
+      : [];
+
+    const outcome = await executeApprovedActionBundle({
+      supabase: ctx.supabase,
+      userId: ctx.userId,
+      proposalId,
+      expiresAt,
+      approvalToken,
+      actions,
+      approvedActionIds,
+    });
+
+    if (outcome.error || !outcome.response) {
+      sendApiError(res, {
+        requestId: ctx.requestId,
+        endpoint: ctx.endpoint,
+        statusCode: outcome.statusCode,
+        source: 'request_validation',
+        code: outcome.code || 'ACTION_EXECUTION_REJECTED',
+        userMessage: outcome.error || 'Could not verify approved action.',
+      });
+      return;
+    }
+
+    sendJson(res, 200, outcome.response);
+  } catch (err: unknown) {
+    respondAiError(
+      res,
+      ctx,
+      err,
+      'Could not apply the approved actions right now. Please try again.',
+    );
   }
 }
 

@@ -1,6 +1,6 @@
 import { User } from 'lucide-react';
 import { NAV_TAB_LABELS, type NavTab } from '../lib/navigationItems.ts';
-import { KovaAiIcon } from './NavIcons.tsx';
+import { EventsNavIcon, KovaAiIcon } from './NavIcons.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface TopBarProps {
@@ -11,6 +11,7 @@ interface TopBarProps {
   pendingRecommendationsCount?: number;
   onOpenSettings: () => void;
   onOpenAiAssistant: () => void;
+  onOpenEvents?: () => void;
   onGoHome: () => void;
 }
 
@@ -22,6 +23,7 @@ export function TopBar({
   pendingRecommendationsCount = 0,
   onOpenSettings,
   onOpenAiAssistant,
+  onOpenEvents,
   onGoHome,
 }: TopBarProps) {
   return (
@@ -46,9 +48,26 @@ export function TopBar({
           {NAV_TAB_LABELS[activeTab]}
         </span>
 
-        {/* Actions: Distinctive Kova AI Assistant trigger + Profile icon/avatar */}
+        {/* Actions: Mobile Events + Distinctive Kova AI Assistant trigger + Profile icon/avatar */}
         <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton compact />
+
+          {onOpenEvents && (
+            <button
+              type="button"
+              onClick={onOpenEvents}
+              aria-label="Events"
+              aria-current={activeTab === 'events' ? 'page' : undefined}
+              title="Events"
+              className={`lg:hidden w-10 h-10 rounded-xl flex items-center justify-center border transition-colors shrink-0 cursor-pointer ${
+                activeTab === 'events'
+                  ? 'bg-[#8215F5]/15 border-[#8215F5]/50 text-accent-soft'
+                  : 'bg-surface hover:bg-elevated border-edge-strong text-ink-muted hover:text-ink'
+              }`}
+            >
+              <EventsNavIcon active={activeTab === 'events'} className="w-[18px] h-[18px]" />
+            </button>
+          )}
 
           <button
             type="button"

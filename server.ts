@@ -3,6 +3,7 @@ import path from 'path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  handleAiActionsExecute,
   handleAiChat,
   handleAiConfig,
   handleAiInterpret,
@@ -63,6 +64,7 @@ async function startServer() {
   app.all('/api/ai/transcribe', (req, res) => void handleAiTranscribe(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/interpret', (req, res) => void handleAiInterpret(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/chat', (req, res) => void handleAiChat(req as unknown as ApiRequest, res as unknown as ApiResponse));
+  app.all('/api/ai/actions/execute', (req, res) => void handleAiActionsExecute(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/recommendations', (req, res) => void handleAiRecommendations(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/recommendations/refine', (req, res) => void handleAiRecommendationsRefine(req as unknown as ApiRequest, res as unknown as ApiResponse));
   app.all('/api/ai/weekly-review', (req, res) => void handleAiWeeklyReview(req as unknown as ApiRequest, res as unknown as ApiResponse));

@@ -11,136 +11,217 @@ export type { VoiceStage };
 
 interface UseVoiceAssistantOptions {
   language: VoiceLanguage;
-  captureMode: VoiceCaptureMode;
-  onTranscriptReady: (transcript: string) => Promise<void> | void;
+  captureMode?: VoiceCaptureMode;
+  /** Configurable pause threshold in ms (default 3000ms). */
+  silenceTimeoutMs?: number;
+  onTranscriptReady: (transcript: string) => void | Promise<void>;
 }
+
+const DEFAULT_SILENCE_TIMEOUT_MS = 3000;
 
 export function useVoiceAssistant({
   language,
-  captureMode,
+  captureMode = 'auto',
+  silenceTimeoutMs = DEFAULT_SILENCE_TIMEOUT_MS,
   onTranscriptReady,
 }: UseVoiceAssistantOptions) {
   const [stage, setStage] = useState<VoiceStage>('idle');
   const [liveTranscript, setLiveTranscript] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
-  const [activeProviderId, setActiveProviderId] = useState<string | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [activeEngine, setActiveEngine] = useState<string | null>(null);
 
-  const activeProviderRef = useRef<VoiceSpeechProvider | null>(null);
+  const providerRef = useRef<VoiceSpeechProvider | null>(null);
   const stageRef = useRef<VoiceStage>('idle');
-  stageRef.current = stage;
-  const sessionSeqRef = useRef(0);
-  const mountedRef = useRef(true);
   const onTranscriptRef = useRef(onTranscriptReady);
+  const languageRef = useRef(language);
+  const captureModeRef = useRef(captureMode);
+  const silenceTimeoutRef = useRef(silenceTimeoutMs);
+  const sessionTokenRef = useRef(0);
+  const completedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   onTranscriptRef.current = onTranscriptReady;
+  languageRef.current = language;
+  captureModeRef.current = captureMode;
+  silenceTimeoutRef.current = silenceTimeoutMs;
+  stageRef.current = stage;
 
   const isVoiceSupported = useMemo(() => hasSupportedVoiceProvider(captureMode), [captureMode]);
 
-  const cancelListening = useCallback(() => {
-    sessionSeqRef.current++;
-    activeProviderRef.current?.cancel();
-    activeProviderRef.current = null;
-    if (!mountedRef.current) return;
-    setStage('idle');
-    setLiveTranscript('');
-    setAudioLevel(0);
-    setActiveProviderId(null);
+  const clearCompletedTimer = useCallback(() => {
+    if (completedTimerRef.current !== null) {
+      clearTimeout(completedTimerRef.current);
+      completedTimerRef.current = null;
+    }
   }, []);
 
+  // Live elapsed duration counter while recording
+  useEffect(() => {
+    if (stage !== 'recording') return;
+    const startedAt = Date.now();
+    setElapsedSeconds(0);
+    const interval = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
+    return () => window.clearInterval(interval);
+  }, [stage]);
+
+  const cancelListening = useCallback(() => {
+    clearCompletedTimer();
+    sessionTokenRef.current += 1;
+    providerRef.current?.cancel();
+    providerRef.current = null;
+    setAudioLevel(0);
+    setElapsedSeconds(0);
+    setLiveTranscript('');
+    setStage('idle');
+    setActiveEngine(null);
+  }, [clearCompletedTimer]);
+
   const stopListening = useCallback(() => {
-    activeProviderRef.current?.stop();
+    if (providerRef.current && stageRef.current === 'recording') {
+      providerRef.current.stop();
+    }
   }, []);
 
   useEffect(() => {
-    mountedRef.current = true;
     return () => {
-      mountedRef.current = false;
-      sessionSeqRef.current++;
-      activeProviderRef.current?.cancel();
-      activeProviderRef.current = null;
+      clearCompletedTimer();
+      sessionTokenRef.current += 1;
+      providerRef.current?.cancel();
+      providerRef.current = null;
     };
-  }, []);
+  }, [clearCompletedTimer]);
 
   const startListening = useCallback(async () => {
-    if (stageRef.current !== 'idle') {
-      stopListening();
+    // Tapping mic while already recording stops and submits cleanly
+    if (stageRef.current === 'recording') {
+      providerRef.current?.stop();
+      return;
+    }
+    if (
+      stageRef.current === 'requesting' ||
+      stageRef.current === 'processing' ||
+      stageRef.current === 'transcribing'
+    ) {
       return;
     }
 
-    const provider = resolveVoiceProvider(captureMode);
-    if (!provider) {
-      setError(
-        'This browser does not support microphone voice capture. Type your natural command below in English, Hindi, or Hinglish.',
-      );
-      return;
-    }
-
-    const sessionId = ++sessionSeqRef.current;
-    let finalHandled = false;
-    const isCurrent = () => mountedRef.current && sessionSeqRef.current === sessionId;
-
+    clearCompletedTimer();
     setError(null);
     setLiveTranscript('');
-    activeProviderRef.current = provider;
-    setActiveProviderId(provider.id);
+    setAudioLevel(0);
+    setElapsedSeconds(0);
+
+    const provider = resolveVoiceProvider(captureModeRef.current);
+    if (!provider) {
+      setStage('error');
+      setError('Voice input is not supported in this browser. Type your command below.');
+      return;
+    }
+
+    const token = ++sessionTokenRef.current;
+    providerRef.current = provider;
+    setActiveEngine(provider.id);
 
     await provider.start(
       {
         onStageChange: (nextStage) => {
-          if (!isCurrent()) return;
+          if (sessionTokenRef.current !== token) return;
           setStage(nextStage);
-          if (nextStage === 'idle') {
-            activeProviderRef.current = null;
-            setActiveProviderId(null);
-          }
         },
         onInterimTranscript: (text) => {
-          if (!isCurrent()) return;
+          if (sessionTokenRef.current !== token) return;
           setLiveTranscript(text);
         },
-        onAudioLevel: (lvl) => {
-          if (!isCurrent()) return;
-          setAudioLevel(lvl);
+        onAudioLevel: (level) => {
+          if (sessionTokenRef.current !== token) return;
+          setAudioLevel(level);
         },
         onError: (msg) => {
-          if (!isCurrent()) return;
+          if (sessionTokenRef.current !== token) return;
+          providerRef.current = null;
+          setAudioLevel(0);
           setError(msg);
-          setStage('idle');
-          activeProviderRef.current = null;
-          setActiveProviderId(null);
+          setStage('error');
         },
-        onFinalTranscript: async (finalText) => {
-          if (!isCurrent() || finalHandled) return;
-          finalHandled = true;
-          setLiveTranscript(finalText);
-          setStage('interpreting');
+        onFinalTranscript: async (spokenText) => {
+          if (sessionTokenRef.current !== token) return;
+          providerRef.current = null;
+          setAudioLevel(0);
+          setLiveTranscript(spokenText);
+          setStage('processing');
           try {
-            await onTranscriptRef.current(finalText);
-          } finally {
-            if (isCurrent()) {
-              setStage('idle');
-              activeProviderRef.current = null;
-              setActiveProviderId(null);
-            }
+            await onTranscriptRef.current(spokenText);
+            if (sessionTokenRef.current !== token) return;
+            setStage('completed');
+            completedTimerRef.current = setTimeout(() => {
+              if (sessionTokenRef.current === token) {
+                setStage('idle');
+                setLiveTranscript('');
+              }
+            }, 1200);
+          } catch (err: unknown) {
+            if (sessionTokenRef.current !== token) return;
+            setError(
+              err instanceof Error ? err.message : 'Could not process voice command.',
+            );
+            setStage('error');
           }
         },
       },
-      { language },
+      {
+        language: languageRef.current,
+        silenceTimeoutMs: silenceTimeoutRef.current,
+      },
     );
-  }, [captureMode, language, stopListening]);
+  }, [clearCompletedTimer]);
 
-  return {
-    stage,
-    isListening: stage === 'listening' || stage === 'requesting',
-    isBusy: stage === 'transcribing' || stage === 'interpreting',
-    liveTranscript,
-    audioLevel,
-    error,
-    setError,
-    isVoiceSupported,
-    activeEngine: activeProviderId,
-    startListening,
-    stopListening,
-    cancelListening,
-  };
+  const dismissError = useCallback(() => {
+    setError(null);
+    if (stageRef.current === 'error') {
+      setStage('idle');
+    }
+  }, []);
+
+  const isListening = stage === 'requesting' || stage === 'recording';
+  const isRecording = stage === 'recording';
+  const isBusy = stage === 'processing' || stage === 'transcribing';
+
+  return useMemo(
+    () => ({
+      stage,
+      isListening,
+      isRecording,
+      isBusy,
+      isVoiceSupported,
+      activeEngine,
+      liveTranscript,
+      audioLevel,
+      elapsedSeconds,
+      error,
+      setError,
+      dismissError,
+      startListening,
+      stopListening,
+      cancelListening,
+    }),
+    [
+      stage,
+      isListening,
+      isRecording,
+      isBusy,
+      isVoiceSupported,
+      activeEngine,
+      liveTranscript,
+      audioLevel,
+      elapsedSeconds,
+      error,
+      dismissError,
+      startListening,
+      stopListening,
+      cancelListening,
+    ],
+  );
 }

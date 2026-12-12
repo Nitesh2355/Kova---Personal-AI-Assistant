@@ -1,5 +1,7 @@
 import type {
   ActiveAiProviderId,
+  AiActionExecutionResponse,
+  AiActionProposalBundle,
   AiChatMessage,
   AiFallbackEntry,
   AiKeyTestResult,
@@ -11,6 +13,7 @@ import type {
   Habit,
   HabitLog,
   Item,
+  KovaEvent,
   MaskedAiProviderKey,
   ProductivityMetrics,
   VoiceAiProviderId,
@@ -223,6 +226,7 @@ function serializeWorkspacePayload(params: {
   timezone: string;
   categories: Category[];
   items: Item[];
+  events?: KovaEvent[];
   habits?: Habit[];
   habitLogs?: HabitLog[];
   productivity?: ProductivityMetrics;
@@ -238,6 +242,19 @@ function serializeWorkspacePayload(params: {
       weeklyCompleted: stats.weeklyCompleted,
     };
   });
+
+  const events = (params.events || []).slice(0, 80).map((ev) => ({
+    id: ev.id,
+    title: ev.title,
+    location: ev.location || '',
+    eventDate: ev.eventDate,
+    eventTime: ev.eventTime,
+    reminderEnabled: ev.reminderEnabled,
+    reminderPreset: ev.reminderPreset,
+    reminderAt: ev.reminderAt,
+    description: ev.description ? ev.description.slice(0, 200) : '',
+    links: (ev.links || []).slice(0, 6),
+  }));
 
   return {
     displayName: params.displayName,
@@ -259,6 +276,7 @@ function serializeWorkspacePayload(params: {
       completedAt: item.completedAt,
       createdAt: item.createdAt,
     })),
+    events,
     habits,
     productivity: params.productivity
       ? {
@@ -346,12 +364,14 @@ export const aiApi = {
     voiceLanguage: VoiceLanguage;
     categories: Category[];
     items: Item[];
+    events?: KovaEvent[];
     habits?: Habit[];
     habitLogs?: HabitLog[];
     productivity?: ProductivityMetrics;
     weeklyReviewContext?: string;
   }): Promise<{
     reply: string;
+    actionProposal?: AiActionProposalBundle | null;
     updatedSummary?: string | null;
     provider?: ActiveAiProviderId;
     model?: string;
@@ -373,6 +393,16 @@ export const aiApi = {
       voiceLanguage: params.voiceLanguage,
       weeklyReviewContext: params.weeklyReviewContext,
       ...serializeWorkspacePayload(params),
+    });
+  },
+
+  async executeActions(params: {
+    proposal: AiActionProposalBundle;
+    approvedActionIds: string[];
+  }): Promise<AiActionExecutionResponse> {
+    return postAi('/api/ai/actions/execute', {
+      proposal: params.proposal,
+      approvedActionIds: params.approvedActionIds,
     });
   },
 

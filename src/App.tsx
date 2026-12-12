@@ -14,6 +14,11 @@ import { useNotifications } from './hooks/useNotifications.ts';
 import { useTheme } from './hooks/useTheme.ts';
 import { aiApi } from './lib/api.ts';
 import { assistantRepo } from './lib/assistantRepository.ts';
+import {
+  eventsRepo,
+  formatEventTimeDisplay,
+  type SaveEventInput,
+} from './lib/eventsRepository.ts';
 import { formatFriendlyDue, suggestCategoryId } from './lib/helpers.ts';
 import {
   getCurrentKovaState,
@@ -30,6 +35,7 @@ import { computeProductivityMetrics, getTodayYmd } from './lib/productivity.ts';
 import { supabase } from './lib/supabase.ts';
 import { SchemaNotInitializedError, supabaseRepo } from './lib/supabaseRepository.ts';
 import type {
+  AiActionProposalBundle,
   AiRecommendation,
   Category,
   CategoryIconName,
@@ -37,6 +43,7 @@ import type {
   HabitLog,
   Item,
   ItemType,
+  KovaEvent,
   RecurrenceType,
   VoiceCaptureMode,
   VoiceInterpretationResult,
@@ -57,6 +64,14 @@ const SchemaSetupScreen = lazy(() =>
 );
 const LibraryView = lazy(() =>
   import('./components/LibraryView.tsx').then((module) => ({ default: module.LibraryView })),
+);
+const EventsView = lazy(() =>
+  import('./components/EventsView.tsx').then((module) => ({ default: module.EventsView })),
+);
+const EventFormModal = lazy(() =>
+  import('./components/EventFormModal.tsx').then((module) => ({
+    default: module.EventFormModal,
+  })),
 );
 const CategoriesView = lazy(() =>
   import('./components/CategoriesView.tsx').then((module) => ({ default: module.CategoriesView })),
@@ -135,6 +150,12 @@ export default function App() {
   const [weeklyReviewLoading, setWeeklyReviewLoading] = useState(false);
   const [weeklyReviewError, setWeeklyReviewError] = useState<string | null>(null);
 
+  // Dedicated Events section state
+  const [events, setEvents] = useState<KovaEvent[]>([]);
+  const [eventsTableReady, setEventsTableReady] = useState(true);
+  const [eventModalOpen, setEventModalOpen] = useState(false);
+  const [editingEvent, setEditingEvent] = useState<KovaEvent | null>(null);
+
   // Confirmation toast
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -143,9 +164,15 @@ export default function App() {
   const inFlightUserIdRef = useRef<string | null>(null);
   const workspaceRef = useRef<WorkspaceBootstrap | null>(workspace);
   workspaceRef.current = workspace;
+  const eventsRef = useRef<KovaEvent[]>(events);
+  eventsRef.current = events;
   const authUserRef = useRef<User | null>(authUser);
   authUserRef.current = authUser;
-  const { showNotification } = useNotifications();
+  const {
+    permission: notificationPermission,
+    requestPermission: requestNotificationPermission,
+    showNotification,
+  } = useNotifications();
 
   const showToast = useCallback((title: string, subtitle?: string, isReminderAlert = false) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -198,6 +225,17 @@ export default function App() {
         .catch(() => {
           // Non-fatal; workspace remains fully usable
         });
+      // Load dedicated Events non-blockingly
+      void eventsRepo
+        .listEvents(user.id)
+        .then((res) => {
+          if (loadedUserIdRef.current !== user.id) return;
+          setEvents(res.events);
+          setEventsTableReady(res.tableReady);
+        })
+        .catch(() => {
+          // Non-fatal; workspace remains usable
+        });
     } catch (err: unknown) {
       loadedUserIdRef.current = null;
       if (err instanceof SchemaNotInitializedError) {
@@ -211,6 +249,32 @@ export default function App() {
         inFlightUserIdRef.current = null;
       }
     }
+  }, []);
+
+  const refreshWorkspaceAfterAiMutation = useCallback(async () => {
+    const user = authUserRef.current;
+    if (!user) return;
+    try {
+      const [ws, evRes] = await Promise.all([
+        supabaseRepo.bootstrapWorkspace(user),
+        eventsRepo.listEvents(user.id),
+      ]);
+      if (authUserRef.current?.id !== user.id) return;
+      setWorkspace(ws);
+      setEvents(evRes.events);
+      setEventsTableReady(evRes.tableReady);
+    } catch {
+      // Keep existing state if transient refresh fails
+    }
+  }, []);
+
+  const reloadEvents = useCallback(async () => {
+    const user = authUserRef.current;
+    if (!user) return;
+    const res = await eventsRepo.listEvents(user.id);
+    if (authUserRef.current?.id !== user.id) return;
+    setEvents(res.events);
+    setEventsTableReady(res.tableReady);
   }, []);
 
   // Listen to Supabase Auth session state (deduplicated against INITIAL_SESSION)
@@ -249,6 +313,10 @@ export default function App() {
         setHabitLogs([]);
         setRecommendations([]);
         setWeeklyReview(null);
+        setEvents([]);
+        setEventsTableReady(true);
+        setEventModalOpen(false);
+        setEditingEvent(null);
         setAiOpen(false);
         setAiWeeklyContext(null);
       }
@@ -348,6 +416,41 @@ export default function App() {
           };
         });
       }
+
+      // Check due Event reminders
+      const deliveredEventIds = new Set<string>();
+      for (const ev of eventsRef.current) {
+        if (!ev.reminderEnabled || !ev.reminderAt || ev.reminderDeliveredAt) continue;
+        const targetMs = Date.parse(ev.reminderAt);
+        const dedupKey = `event:${ev.id}:${ev.reminderAt}`;
+        if (!Number.isNaN(targetMs) && targetMs <= now && !alertedReminderIdsRef.current.has(dedupKey)) {
+          alertedReminderIdsRef.current.add(dedupKey);
+          const subtitleParts = [
+            ev.eventTime ? formatEventTimeDisplay(ev.eventTime) : 'All day',
+            ev.location ? ev.location : null,
+          ].filter(Boolean);
+          const subtitle = subtitleParts.join(' · ') || 'Event';
+          showToast(`Event: ${ev.title}`, subtitle, true);
+          if (ws.profile.notificationsEnabled) {
+            void showNotification(`Event: ${ev.title}`, subtitle, `kova-event-${ev.id}`);
+          }
+          try {
+            await eventsRepo.markReminderDelivered(signedInUserId, ev.id);
+            deliveredEventIds.add(ev.id);
+          } catch {
+            // ignore transient update error
+          }
+        }
+      }
+
+      if (deliveredEventIds.size > 0) {
+        const deliveredIso = new Date().toISOString();
+        setEvents((prev) =>
+          prev.map((ev) =>
+            deliveredEventIds.has(ev.id) ? { ...ev, reminderDeliveredAt: deliveredIso } : ev,
+          ),
+        );
+      }
     };
 
     const interval = setInterval(() => {
@@ -374,6 +477,10 @@ export default function App() {
       if (next.modal !== 'ai-assistant') {
         setAiOpen(false);
       }
+      if (next.modal !== 'event-modal') {
+        setEventModalOpen(false);
+        setEditingEvent(null);
+      }
       setActiveTab(next.tab);
       setSelectedCategoryId(next.categoryId);
     };
@@ -388,6 +495,8 @@ export default function App() {
         setQuickAddOpen(false);
         setEditingItem(null);
         setQuickAddVoiceStart(false);
+        setEventModalOpen(false);
+        setEditingEvent(null);
         setAiOpen(false);
         setActiveTab('home');
         setSelectedCategoryId(null);
@@ -406,22 +515,35 @@ export default function App() {
         return;
       }
 
-      if (tab === activeTab && selectedCategoryId === null && !quickAddOpen && !aiOpen) {
+      if (
+        tab === activeTab &&
+        selectedCategoryId === null &&
+        !quickAddOpen &&
+        !aiOpen &&
+        !eventModalOpen
+      ) {
         return;
       }
 
       setAiOpen(false);
+      setEventModalOpen(false);
+      setEditingEvent(null);
       setActiveTab(tab);
       setSelectedCategoryId(null);
 
       const currentModal = getCurrentKovaState()?.modal;
-      if (opts?.replaceIfModal && (currentModal === 'quick-add' || currentModal === 'ai-assistant')) {
+      if (
+        opts?.replaceIfModal &&
+        (currentModal === 'quick-add' ||
+          currentModal === 'ai-assistant' ||
+          currentModal === 'event-modal')
+      ) {
         replaceKovaState({ tab, categoryId: null, modal: null });
       } else {
         pushKovaState({ tab, categoryId: null, modal: null });
       }
     },
-    [activeTab, selectedCategoryId, quickAddOpen, aiOpen],
+    [activeTab, selectedCategoryId, quickAddOpen, aiOpen, eventModalOpen],
   );
 
   const handleSelectCategory = useCallback(
@@ -500,11 +622,25 @@ export default function App() {
     popModalHistoryIfActive('ai-assistant');
   }, []);
 
+  const openEventModal = useCallback((event?: KovaEvent | null) => {
+    setEditingEvent(event ?? null);
+    setEventModalOpen(true);
+    if (getCurrentKovaState()?.modal !== 'event-modal') {
+      pushModalHistory('event-modal');
+    }
+  }, []);
+
+  const closeEventModal = useCallback(() => {
+    setEventModalOpen(false);
+    setEditingEvent(null);
+    popModalHistoryIfActive('event-modal');
+  }, []);
+
   // Fast keyboard shortcuts (N for Quick Add, V for Voice, A for Kova AI Assistant)
   useEffect(() => {
     if (!workspace) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (quickAddOpen || aiOpen) return;
+      if (quickAddOpen || aiOpen || eventModalOpen) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -529,7 +665,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [workspace, quickAddOpen, aiOpen, openQuickAdd, openAiAssistant]);
+  }, [workspace, quickAddOpen, aiOpen, eventModalOpen, openQuickAdd, openAiAssistant]);
 
   // CRUD handlers backed directly by Supabase
   const handleSaveManual = async (payload: {
@@ -1075,14 +1211,90 @@ export default function App() {
     setActiveTab('home');
     setSelectedCategoryId(null);
     setQuickAddOpen(false);
+    setEventModalOpen(false);
+    setEditingEvent(null);
     setAiOpen(false);
     setAiWeeklyContext(null);
     setHabits([]);
     setHabitLogs([]);
     setRecommendations([]);
     setWeeklyReview(null);
+    setEvents([]);
+    setEventsTableReady(true);
     resetToHomeHistory();
   };
+
+  // Dedicated Events CRUD handlers
+  const handleSaveEvent = useCallback(
+    async (input: SaveEventInput, editingId?: string) => {
+      const user = authUserRef.current;
+      if (!user) return;
+
+      if (editingId) {
+        const updated = await eventsRepo.updateEvent(user.id, editingId, input);
+        setEvents((prev) =>
+          prev
+            .map((ev) => (ev.id === updated.id ? updated : ev))
+            .sort((a, b) => a.eventDate.localeCompare(b.eventDate)),
+        );
+        setEventsTableReady(true);
+        showToast('Event updated ✓', updated.title);
+      } else {
+        const created = await eventsRepo.createEvent(user.id, input);
+        setEvents((prev) =>
+          [...prev, created].sort((a, b) => a.eventDate.localeCompare(b.eventDate)),
+        );
+        setEventsTableReady(true);
+        showToast('Event created ✓', created.title);
+      }
+    },
+    [showToast],
+  );
+
+  const handleDeleteEvent = useCallback(
+    async (event: KovaEvent) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      setEvents((prev) => prev.filter((ev) => ev.id !== event.id));
+      try {
+        await eventsRepo.deleteEvent(user.id, event.id);
+        showToast('Event deleted', event.title);
+      } catch (err: unknown) {
+        setEvents((prev) =>
+          prev.some((ev) => ev.id === event.id)
+            ? prev
+            : [...prev, event].sort((a, b) => a.eventDate.localeCompare(b.eventDate)),
+        );
+        showToast(
+          'Could not delete event',
+          err instanceof Error ? err.message : 'Please try again.',
+        );
+      }
+    },
+    [showToast],
+  );
+
+  const handleRequestNotificationsForEvent = useCallback(async () => {
+    const res = await requestNotificationPermission();
+    if (
+      res.ok &&
+      authUserRef.current &&
+      workspaceRef.current &&
+      !workspaceRef.current.profile.notificationsEnabled
+    ) {
+      try {
+        const updatedProfile = await supabaseRepo.updateProfile(authUserRef.current.id, {
+          notificationsEnabled: true,
+        });
+        setWorkspace((prev) => (prev ? { ...prev, profile: updatedProfile } : prev));
+      } catch {
+        // Non-fatal
+      }
+    }
+    return typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : ('unsupported' as const);
+  }, [requestNotificationPermission]);
 
   // Deterministic Productivity Score (real recorded data only)
   const tzForMetrics = workspace?.profile.timezone || 'Asia/Kolkata';
@@ -1107,6 +1319,7 @@ export default function App() {
         voiceLanguage: ws.profile.voiceLanguage || 'auto',
         categories: ws.categories,
         items: ws.items,
+        events: eventsRef.current,
         habits,
         habitLogs,
         productivity: productivityMetrics,
@@ -1114,6 +1327,67 @@ export default function App() {
       });
     },
     [chatHistory.sendMessage, habits, habitLogs, productivityMetrics, aiWeeklyContext],
+  );
+
+  const handleApplyActionProposal = useCallback(
+    async (
+      messageId: string,
+      proposal: AiActionProposalBundle,
+      approvedActionIds: string[],
+    ) => {
+      chatHistory.updateMessageProposalState(messageId, { proposalStatus: 'applying' });
+      try {
+        const executionOutcome = await aiApi.executeActions({
+          proposal,
+          approvedActionIds,
+        });
+        const nextStatus =
+          executionOutcome.failedCount > 0 && executionOutcome.succeededCount > 0
+            ? 'partial'
+            : executionOutcome.failedCount > 0
+              ? 'pending'
+              : 'applied';
+
+        chatHistory.updateMessageProposalState(messageId, {
+          proposalStatus: nextStatus,
+          executionOutcome,
+        });
+
+        if (executionOutcome.succeededCount > 0) {
+          await refreshWorkspaceAfterAiMutation();
+          showToast(
+            executionOutcome.failedCount > 0 ? 'Partially applied' : 'Changes applied ✓',
+            executionOutcome.summary,
+          );
+          void chatHistory.appendAssistantSummaryNote(
+            `Approved changes applied: ${executionOutcome.summary}`,
+          );
+        } else {
+          throw new Error(
+            executionOutcome.results[0]?.message ||
+              executionOutcome.summary ||
+              'Could not apply the requested changes.',
+          );
+        }
+      } catch (err: unknown) {
+        chatHistory.updateMessageProposalState(messageId, { proposalStatus: 'pending' });
+        throw err;
+      }
+    },
+    [
+      chatHistory.updateMessageProposalState,
+      chatHistory.appendAssistantSummaryNote,
+      refreshWorkspaceAfterAiMutation,
+      showToast,
+    ],
+  );
+
+  const handleCancelActionProposal = useCallback(
+    (messageId: string, _proposal: AiActionProposalBundle) => {
+      chatHistory.updateMessageProposalState(messageId, { proposalStatus: 'cancelled' });
+      showToast('Cancelled', 'No changes were made.');
+    },
+    [chatHistory.updateMessageProposalState, showToast],
   );
 
   // Proactive Recommendations handlers
@@ -1521,6 +1795,7 @@ export default function App() {
         aiOpen={aiOpen}
         pendingRecommendationsCount={pendingRecommendations.length}
         onGoHome={() => navigateToTab('home')}
+        onOpenEvents={() => navigateToTab('events')}
         onOpenAiAssistant={() => openAiAssistant('chat')}
         onOpenSettings={() => navigateToTab('settings')}
       />
@@ -1565,6 +1840,18 @@ export default function App() {
             onDeleteItem={handleDeleteItem}
             onSnooze={handleSnooze}
             onOpenQuickAdd={() => openQuickAdd()}
+          />
+        )}
+
+        {activeTab === 'events' && (
+          <EventsView
+            events={events}
+            tableReady={eventsTableReady}
+            timezone={tz}
+            onAddEvent={() => openEventModal(null)}
+            onEditEvent={(ev) => openEventModal(ev)}
+            onDeleteEvent={handleDeleteEvent}
+            onRetryLoad={reloadEvents}
           />
         )}
 
@@ -1678,6 +1965,21 @@ export default function App() {
         </Suspense>
       )}
 
+      {eventModalOpen && (
+        <Suspense fallback={null}>
+          <EventFormModal
+            open={eventModalOpen}
+            editingEvent={editingEvent}
+            timezone={tz}
+            notificationPermission={notificationPermission}
+            onRequestNotifications={handleRequestNotificationsForEvent}
+            onClose={closeEventModal}
+            onSave={handleSaveEvent}
+            onDelete={handleDeleteEvent}
+          />
+        </Suspense>
+      )}
+
       {aiOpen && (
         <Suspense fallback={null}>
           <AiAssistantModal
@@ -1686,6 +1988,7 @@ export default function App() {
             profile={workspace.profile}
             categories={workspace.categories}
             items={workspace.items}
+            events={events}
             conversations={chatHistory.conversations}
             hasMoreConversations={chatHistory.hasMoreConversations}
             conversationsLoading={chatHistory.conversationsLoading}
@@ -1711,6 +2014,8 @@ export default function App() {
             onDeleteConversation={chatHistory.deleteConversation}
             onClearAllHistory={chatHistory.clearAllHistory}
             onSendMessage={handleSendAiMessage}
+            onApplyActionProposal={handleApplyActionProposal}
+            onCancelActionProposal={handleCancelActionProposal}
             onClearWeeklyContext={() => setAiWeeklyContext(null)}
             onRefreshRecommendations={handleRefreshRecommendations}
             onApplyRecommendation={handleApplyRecommendation}

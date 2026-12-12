@@ -222,6 +222,9 @@ export interface AiChatMessage {
   content: string;
   clientMessageId?: string | null;
   createdAt: string;
+  actionProposal?: AiActionProposalBundle | null;
+  proposalStatus?: AiActionProposalStatus;
+  executionOutcome?: AiActionExecutionResponse | null;
 }
 
 export interface WeeklyReviewReport {
@@ -398,5 +401,126 @@ export interface AiExecutionMeta {
   model: string;
   fallbackUsed: boolean;
 }
+
+// =========================================================================
+// EVENTS SECTION
+// =========================================================================
+
+export type EventReminderPreset =
+  | 'none'
+  | 'at_time'
+  | '5m'
+  | '15m'
+  | '30m'
+  | '1h'
+  | '1d'
+  | 'custom';
+
+export interface EventLink {
+  label: string;
+  url: string;
+}
+
+export interface KovaEvent {
+  id: string;
+  userId: string;
+  title: string;
+  location: string;
+  /** Calendar date in YYYY-MM-DD (user local timezone) */
+  eventDate: string;
+  /** Optional 24-hour time in HH:MM (or null for all-day / untimed event) */
+  eventTime: string | null;
+  /** UTC ISO timestamp when reminder should trigger, or null */
+  reminderAt: string | null;
+  reminderEnabled: boolean;
+  reminderPreset: EventReminderPreset;
+  reminderDeliveredAt: string | null;
+  description: string;
+  links: EventLink[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+// =========================================================================
+// KOVA AI - STRUCTURED ACTION PROPOSALS & MANDATORY APPROVAL WORKFLOW
+// =========================================================================
+
+export type AiActionType =
+  | 'CREATE'
+  | 'UPDATE'
+  | 'DELETE'
+  | 'CREATE_CATEGORY'
+  | 'UPDATE_CATEGORY'
+  | 'DELETE_CATEGORY';
+
+export type AiActionEntityType = 'item' | 'event' | 'category';
+
+export type AiActionProposalStatus = 'pending' | 'applying' | 'applied' | 'partial' | 'cancelled';
+
+export interface AiActionFieldDiff {
+  field: string;
+  label: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface AiActionTargetRef {
+  id: string;
+  title: string;
+  entityType: AiActionEntityType;
+  subtitle?: string;
+}
+
+export interface AiProposedAction {
+  /** Stable identifier inside this proposal bundle (for selective removal/approval) */
+  actionId: string;
+  type: AiActionType;
+  entityType: AiActionEntityType;
+  /** Human-friendly label for destination section or category (e.g. "Events", "Tasks · Business") */
+  destinationLabel: string;
+  /** Primary title of the record being created, updated, or deleted */
+  recordTitle: string;
+  /** Short 1-line summary of the action */
+  summary: string;
+  isDestructive: boolean;
+  /** Exact target records affected (for UPDATE / DELETE / bulk DELETE) */
+  targets?: AiActionTargetRef[];
+  /** Human-readable field list or old -> new diffs */
+  diffs: AiActionFieldDiff[];
+  /** Server-validated normalized payload executed ONLY after approval */
+  payload: Record<string, unknown>;
+}
+
+export interface AiActionProposalBundle {
+  proposalId: string;
+  expiresAt: string;
+  /** Server-signed HMAC token binding userId + proposalId + canonical actions */
+  approvalToken: string;
+  summary: string;
+  hasDestructiveActions: boolean;
+  actions: AiProposedAction[];
+}
+
+export interface AiActionItemResult {
+  actionId: string;
+  type: AiActionType;
+  entityType: AiActionEntityType;
+  recordTitle: string;
+  ok: boolean;
+  message: string;
+  createdId?: string;
+  affectedCount?: number;
+}
+
+export interface AiActionExecutionResponse {
+  proposalId: string;
+  ok: boolean;
+  alreadyExecuted?: boolean;
+  summary: string;
+  results: AiActionItemResult[];
+  succeededCount: number;
+  failedCount: number;
+}
+
 
 

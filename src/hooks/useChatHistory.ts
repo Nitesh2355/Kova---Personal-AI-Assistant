@@ -9,12 +9,15 @@ import {
   setLastActiveConversationId,
 } from '../lib/chatHistoryRepository.ts';
 import type {
+  AiActionExecutionResponse,
+  AiActionProposalStatus,
   AiChatMessage,
   AiConversation,
   Category,
   Habit,
   HabitLog,
   Item,
+  KovaEvent,
   ProductivityMetrics,
   VoiceLanguage,
 } from '../shared/types.ts';
@@ -28,6 +31,7 @@ export interface ChatWorkspaceContextPayload {
   voiceLanguage: VoiceLanguage;
   categories: Category[];
   items: Item[];
+  events?: KovaEvent[];
   habits?: Habit[];
   habitLogs?: HabitLog[];
   productivity?: ProductivityMetrics;
@@ -493,8 +497,17 @@ export function useChatHistory(params: { userId: string | null; enabled: boolean
           clientMessageId: assistantClientMsgId,
         });
 
+        const enrichedAssistantMsg: AiChatMessage = aiResult.actionProposal
+          ? {
+              ...savedAssistantMsg,
+              actionProposal: aiResult.actionProposal,
+              proposalStatus: 'pending',
+              executionOutcome: null,
+            }
+          : savedAssistantMsg;
+
         if (activeConversationIdRef.current === targetConvId) {
-          setMessages((prev) => mergeUniqueMessages(prev, [savedAssistantMsg]));
+          setMessages((prev) => mergeUniqueMessages(prev, [enrichedAssistantMsg]));
         }
 
         const nextTotalCount = Math.max(
@@ -537,6 +550,58 @@ export function useChatHistory(params: { userId: string | null; enabled: boolean
     [userId],
   );
 
+  const updateMessageProposalState = useCallback(
+    (
+      messageId: string,
+      patch: {
+        proposalStatus: AiActionProposalStatus;
+        executionOutcome?: AiActionExecutionResponse | null;
+      },
+    ) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? {
+                ...m,
+                proposalStatus: patch.proposalStatus,
+                ...(patch.executionOutcome !== undefined
+                  ? { executionOutcome: patch.executionOutcome }
+                  : {}),
+              }
+            : m,
+        ),
+      );
+    },
+    [],
+  );
+
+  const appendAssistantSummaryNote = useCallback(
+    async (text: string) => {
+      const convId = activeConversationIdRef.current;
+      if (!userId || !convId || !text.trim()) return;
+      try {
+        const saved = await chatHistoryRepo.saveMessage(userId, {
+          conversationId: convId,
+          role: 'assistant',
+          content: text.trim(),
+          clientMessageId: makeClientMessageId('a'),
+        });
+        if (activeConversationIdRef.current === convId) {
+          setMessages((prev) => mergeUniqueMessages(prev, [saved]));
+        }
+        const currentConv = conversationsRef.current.find((c) => c.id === convId);
+        const updated = await chatHistoryRepo.updateConversation(userId, convId, {
+          lastMessageAt: saved.createdAt,
+          messageCount: Math.max((currentConv?.messageCount || 0) + 1, messagesRef.current.length + 1),
+        });
+        setConversations((prev) => [updated, ...prev.filter((c) => c.id !== convId)]);
+      } catch {
+        // Non-fatal; execution already succeeded
+      }
+    },
+    [userId],
+  );
+
   return {
     conversations,
     hasMoreConversations,
@@ -560,5 +625,7 @@ export function useChatHistory(params: { userId: string | null; enabled: boolean
     deleteConversation,
     clearAllHistory,
     sendMessage,
+    updateMessageProposalState,
+    appendAssistantSummaryNote,
   };
 }

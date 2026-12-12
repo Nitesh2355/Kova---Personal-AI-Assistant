@@ -18,8 +18,8 @@ export const BottomNav = memo(function BottomNav({
   onSelectTab,
   onOpenQuickAdd,
 }: BottomNavProps) {
-  const leftItems = PRIMARY_NAV_ITEMS.slice(0, 2);
-  const rightItems = PRIMARY_NAV_ITEMS.slice(2, 4);
+  const leftItems = PRIMARY_NAV_ITEMS.filter((i) => i.id === 'home' || i.id === 'library');
+  const rightItems = PRIMARY_NAV_ITEMS.filter((i) => i.id === 'categories' || i.id === 'favourites');
 
   const renderTabButton = (item: NavItemConfig) => {
     const Icon = item.icon;

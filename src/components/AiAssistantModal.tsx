@@ -26,15 +26,19 @@ import {
 } from 'react';
 import { useVoiceAssistant } from '../hooks/useVoiceAssistant.ts';
 import type {
+  AiActionProposalBundle,
   AiChatMessage,
   AiConversation,
   AiRecommendation,
   Category,
   Item,
+  KovaEvent,
   Profile,
 } from '../shared/types.ts';
+import { AiActionApprovalCard } from './AiActionApprovalCard.tsx';
 import { KovaAiIcon } from './NavIcons.tsx';
 import { RecommendationCard } from './RecommendationCard.tsx';
+import { VoiceRecorderBar } from './VoiceRecorderBar.tsx';
 
 interface AiAssistantModalProps {
   open: boolean;
@@ -42,6 +46,7 @@ interface AiAssistantModalProps {
   profile: Profile;
   categories: Category[];
   items: Item[];
+  events: KovaEvent[];
   conversations: AiConversation[];
   hasMoreConversations: boolean;
   conversationsLoading: boolean;
@@ -67,6 +72,12 @@ interface AiAssistantModalProps {
   onDeleteConversation: (conversationId: string) => Promise<void>;
   onClearAllHistory: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
+  onApplyActionProposal: (
+    messageId: string,
+    proposal: AiActionProposalBundle,
+    approvedActionIds: string[],
+  ) => Promise<void>;
+  onCancelActionProposal: (messageId: string, proposal: AiActionProposalBundle) => void;
   onClearWeeklyContext: () => void;
   onRefreshRecommendations: () => Promise<void>;
   onApplyRecommendation: (rec: AiRecommendation) => Promise<void>;
@@ -80,12 +91,12 @@ interface AiAssistantModalProps {
 }
 
 const SUGGESTED_QUESTIONS = [
-  'How productive was I this week?',
+  'Create a task to complete my project tomorrow at 10 AM',
   'What tasks are overdue?',
+  'Show my upcoming events',
+  'Add a new category named Travel',
+  'How productive was I this week?',
   'Find all my YouTube-related ideas',
-  'Which category has the most pending tasks?',
-  'What should I focus on tomorrow?',
-  'Suggest improvements to my weekly workflow',
 ];
 
 function formatRelativeTimestamp(iso: string): string {
@@ -223,6 +234,7 @@ export function AiAssistantModal({
   profile,
   categories,
   items,
+  events,
   conversations,
   hasMoreConversations,
   conversationsLoading,
@@ -248,6 +260,8 @@ export function AiAssistantModal({
   onDeleteConversation,
   onClearAllHistory,
   onSendMessage,
+  onApplyActionProposal,
+  onCancelActionProposal,
   onClearWeeklyContext,
   onRefreshRecommendations,
   onApplyRecommendation,
@@ -361,6 +375,7 @@ export function AiAssistantModal({
   const voice = useVoiceAssistant({
     language: profile.voiceLanguage || 'auto',
     captureMode: profile.voiceCaptureMode || 'auto',
+    silenceTimeoutMs: 3000,
     onTranscriptReady: async (transcript) => {
       const cleaned = transcript.trim();
       if (!cleaned) return;
@@ -370,11 +385,12 @@ export function AiAssistantModal({
     },
   });
 
+  const { cancelListening } = voice;
   useEffect(() => {
-    if (!open && (voice.isListening || voice.isBusy)) {
-      voice.cancelListening();
+    if (!open) {
+      cancelListening();
     }
-  }, [open, voice]);
+  }, [open, cancelListening]);
 
   const pendingRecs = useMemo(
     () => recommendations.filter((r) => r.status === 'pending'),
@@ -961,9 +977,11 @@ export function AiAssistantModal({
                       </p>
                       <p className="text-xs sm:text-[13px] text-ink-muted leading-relaxed">
                         I have context on your {items.length} saved item
-                        {items.length === 1 ? '' : 's'} across {categories.length} categor
-                        {categories.length === 1 ? 'y' : 'ies'}. Ask about your week, overdue tasks,
-                        ideas, or workflow improvements.
+                        {items.length === 1 ? '' : 's'}, {events.length} event
+                        {events.length === 1 ? '' : 's'}, and {categories.length} categor
+                        {categories.length === 1 ? 'y' : 'ies'}. Ask questions or tell me to
+                        create, edit, or delete records — I’ll always show a preview for your
+                        approval first.
                       </p>
                     </div>
 
@@ -1023,21 +1041,36 @@ export function AiAssistantModal({
                         key={msg.id}
                         className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                       >
-                        <div
-                          className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 ${
-                            msg.role === 'user'
-                              ? 'bg-[#8215F5] text-white rounded-br-md'
-                              : 'bg-surface border border-edge text-ink rounded-bl-md'
-                          }`}
-                        >
-                          {msg.role === 'user' ? (
+                        {msg.role === 'user' ? (
+                          <div className="max-w-[88%] rounded-2xl rounded-br-md px-3.5 py-2.5 bg-[#8215F5] text-white">
                             <p className="text-[13px] leading-relaxed whitespace-pre-wrap">
                               {msg.content}
                             </p>
-                          ) : (
-                            renderFormattedReply(msg.content)
-                          )}
-                        </div>
+                          </div>
+                        ) : (
+                          <div className="w-full max-w-[92%] space-y-1">
+                            <div className="inline-block max-w-full rounded-2xl rounded-bl-md px-3.5 py-2.5 bg-surface border border-edge text-ink">
+                              {renderFormattedReply(msg.content)}
+                            </div>
+                            {msg.actionProposal && (
+                              <AiActionApprovalCard
+                                proposal={msg.actionProposal}
+                                status={msg.proposalStatus || 'pending'}
+                                executionOutcome={msg.executionOutcome}
+                                onApply={(approvedActionIds) =>
+                                  onApplyActionProposal(
+                                    msg.id,
+                                    msg.actionProposal!,
+                                    approvedActionIds,
+                                  )
+                                }
+                                onCancel={() =>
+                                  onCancelActionProposal(msg.id, msg.actionProposal!)
+                                }
+                              />
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1071,36 +1104,21 @@ export function AiAssistantModal({
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* Voice status strip */}
-              {(voice.isListening || voice.isBusy || voice.error) && (
-                <div className="px-4 sm:px-5 py-2 border-t border-edge bg-surface/90 text-xs flex items-center justify-between gap-2">
-                  {voice.error ? (
-                    <p className="text-rose-500 dark:text-rose-400 truncate">{voice.error}</p>
-                  ) : voice.isBusy ? (
-                    <span className="inline-flex items-center gap-2 text-accent-soft">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Transcribing voice…</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-2 text-accent-soft truncate">
-                      <span className="w-2 h-2 rounded-full bg-[#8215F5] animate-pulse shrink-0" />
-                      <span className="truncate">
-                        {voice.liveTranscript || 'Listening… tap mic again when done'}
-                      </span>
-                    </span>
-                  )}
-                  {(voice.isListening || voice.error) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        voice.cancelListening();
-                        voice.setError(null);
-                      }}
-                      className="text-ink-muted hover:text-ink shrink-0 cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  )}
+              {/* Continuous Voice Recorder status bar */}
+              {(voice.stage !== 'idle' || voice.error) && (
+                <div className="px-4 sm:px-5 py-2 border-t border-edge bg-surface/95 shrink-0">
+                  <VoiceRecorderBar
+                    stage={voice.stage}
+                    liveTranscript={voice.liveTranscript}
+                    audioLevel={voice.audioLevel}
+                    elapsedSeconds={voice.elapsedSeconds}
+                    activeEngine={voice.activeEngine}
+                    error={voice.error}
+                    onStop={voice.stopListening}
+                    onCancel={voice.cancelListening}
+                    onRetry={() => void voice.startListening()}
+                    onDismissError={voice.dismissError}
+                  />
                 </div>
               )}
 
@@ -1116,7 +1134,7 @@ export function AiAssistantModal({
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     disabled={chatLoading}
-                    placeholder="Ask about your tasks, ideas, or week…"
+                    placeholder="Ask or command Kova (e.g. create task, event, edit, delete)…"
                     className="flex-1 min-w-0 bg-transparent text-sm text-ink placeholder:text-ink-faint focus:outline-none px-1.5 h-9"
                   />
 
@@ -1124,12 +1142,18 @@ export function AiAssistantModal({
                     <button
                       type="button"
                       disabled={chatLoading || voice.isBusy}
-                      onClick={() => void voice.startListening()}
+                      onClick={() => {
+                        if (voice.isListening) {
+                          voice.stopListening();
+                        } else {
+                          void voice.startListening();
+                        }
+                      }}
                       aria-label={voice.isListening ? 'Stop voice input' : 'Speak to Kova AI'}
                       title={
                         voice.isListening
-                          ? 'Stop listening'
-                          : 'Speak in English, Hindi, or Hinglish'
+                          ? 'Stop listening and send'
+                          : 'Speak continuously in English, Hindi, or Hinglish'
                       }
                       className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
                         voice.isListening

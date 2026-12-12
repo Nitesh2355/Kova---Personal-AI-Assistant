@@ -72,6 +72,44 @@ export function TasksNavIcon({ active = false, className = '' }: NavIconProps) {
   );
 }
 
+export function EventsNavIcon({ active = false, className = '' }: NavIconProps) {
+  if (active) {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="currentColor"
+        className={className}
+        aria-hidden="true"
+      >
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M7 2.5a.9.9 0 0 1 .9.9V5h8.2V3.4a.9.9 0 1 1 1.8 0V5H19a2.5 2.5 0 0 1 2.5 2.5v11.5A2.5 2.5 0 0 1 19 21.5H5A2.5 2.5 0 0 1 2.5 19V7.5A2.5 2.5 0 0 1 5 5h1.1V3.4A.9.9 0 0 1 7 2.5ZM5 9.6h14V7.5a.7.7 0 0 0-.7-.7H5.7a.7.7 0 0 0-.7.7v2.1Zm3.2 3.2a1.2 1.2 0 1 0 0 2.4h2.6a1.2 1.2 0 1 0 0-2.4H8.2Z"
+        />
+      </svg>
+    );
+  }
+
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="3" y="4.5" width="18" height="16.5" rx="2.5" />
+      <path d="M8 2.8v3.2" />
+      <path d="M16 2.8v3.2" />
+      <path d="M3 9.5h18" />
+      <path d="M8 14h3" />
+    </svg>
+  );
+}
+
 export function CategoriesNavIcon({ active = false, className = '' }: NavIconProps) {
   if (active) {
     return (

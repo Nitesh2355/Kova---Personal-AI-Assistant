@@ -15,10 +15,13 @@ import {
   createLegacyGeminiRunner,
   type AiExecutionRunner,
 } from './aiProvider.ts';
+import type { RawAiProposedActionInput } from './aiActions.ts';
 
 export interface PromptCategory {
   id: string;
   name: string;
+  icon?: string;
+  color?: string;
   isSystemInbox?: boolean;
 }
 
@@ -56,6 +59,19 @@ export interface PromptProductivitySummary {
   overdueTasks: number;
   activeDaysLast7: number;
   habitConsistencyPercent: number | null;
+}
+
+export interface PromptEvent {
+  id: string;
+  title: string;
+  location: string;
+  eventDate: string;
+  eventTime: string | null;
+  reminderEnabled: boolean;
+  reminderPreset: string;
+  reminderAt: string | null;
+  description: string;
+  links: Array<{ label: string; url: string }>;
 }
 
 export interface ChatTurnInput {
@@ -218,6 +234,7 @@ function serializeWorkspaceContext(params: {
   categories: PromptCategory[];
   items: PromptItem[];
   displayItems?: PromptItem[];
+  events?: PromptEvent[];
   habits?: PromptHabit[];
   productivity?: PromptProductivitySummary;
 }): string {
@@ -239,6 +256,14 @@ function serializeWorkspaceContext(params: {
     const desc = item.description ? ` | note="${item.description.slice(0, 90)}"` : '';
     const done = item.completedAt ? ` | doneAt=${item.completedAt}` : '';
     return `- id="${item.id}" | type=${item.itemType} | status=${item.status}${fav} | cat="${cat}" | title="${item.title}" | due=${item.dueAt ?? 'none'}${done}${desc}`;
+  });
+
+  const eventLines = (params.events || []).slice(0, 60).map((ev) => {
+    const loc = ev.location ? ` | loc="${ev.location.slice(0, 80)}"` : '';
+    const rem = ev.reminderEnabled ? ` | reminder=${ev.reminderPreset}` : '';
+    const linkCount = ev.links?.length ? ` | links=${ev.links.length}` : '';
+    const desc = ev.description ? ` | desc="${ev.description.slice(0, 80)}"` : '';
+    return `- id="${ev.id}" | date=${ev.eventDate} | time=${ev.eventTime ?? 'all-day'} | title="${ev.title}"${loc}${rem}${linkCount}${desc}`;
   });
 
   const habitLines = (params.habits || []).map(
@@ -264,6 +289,9 @@ ${catLines.join('\n') || '(None)'}
 
 Items (${params.items.length} total, showing ${itemsToList.length} prioritized):
 ${itemLines.join('\n') || '(No items yet)'}
+
+Events (${(params.events || []).length} total):
+${eventLines.join('\n') || '(No events yet)'}
 
 Tracked Habits (${habitLines.length}):
 ${habitLines.join('\n') || '(No habits tracked yet)'}`;
@@ -466,6 +494,144 @@ async function summarizeConversationSegment(
   return result.text.trim().slice(0, 1100);
 }
 
+const CHAT_PROPOSED_ACTION_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    type: {
+      type: Type.STRING,
+      enum: [
+        'CREATE',
+        'UPDATE',
+        'DELETE',
+        'CREATE_CATEGORY',
+        'UPDATE_CATEGORY',
+        'DELETE_CATEGORY',
+      ],
+    },
+    entityType: {
+      type: Type.STRING,
+      enum: ['item', 'event', 'category'],
+    },
+    targetId: { type: Type.STRING, nullable: true },
+    targetIds: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      nullable: true,
+    },
+    title: { type: Type.STRING, nullable: true },
+    description: { type: Type.STRING, nullable: true },
+    itemType: {
+      type: Type.STRING,
+      enum: ['task', 'idea', 'note', 'reminder'],
+      nullable: true,
+    },
+    status: {
+      type: Type.STRING,
+      enum: ['pending', 'completed'],
+      nullable: true,
+    },
+    categoryId: { type: Type.STRING, nullable: true },
+    categoryName: { type: Type.STRING, nullable: true },
+    dueAt: { type: Type.STRING, nullable: true },
+    clearDueAt: { type: Type.BOOLEAN, nullable: true },
+    hasExplicitTime: { type: Type.BOOLEAN, nullable: true },
+    isFavourite: { type: Type.BOOLEAN, nullable: true },
+    recurrence: {
+      type: Type.STRING,
+      enum: ['none', 'daily', 'weekly', 'monthly', 'custom'],
+      nullable: true,
+    },
+    recurrenceIntervalDays: { type: Type.INTEGER, nullable: true },
+    url: { type: Type.STRING, nullable: true },
+    eventDate: { type: Type.STRING, nullable: true },
+    eventTime: { type: Type.STRING, nullable: true },
+    clearEventTime: { type: Type.BOOLEAN, nullable: true },
+    location: { type: Type.STRING, nullable: true },
+    reminderPreset: {
+      type: Type.STRING,
+      enum: ['none', 'at_time', '5m', '15m', '30m', '1h', '1d', 'custom'],
+      nullable: true,
+    },
+    reminderAt: { type: Type.STRING, nullable: true },
+    links: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          label: { type: Type.STRING, nullable: true },
+          url: { type: Type.STRING },
+        },
+        required: ['url'],
+      },
+      nullable: true,
+    },
+    name: { type: Type.STRING, nullable: true },
+    color: { type: Type.STRING, nullable: true },
+    icon: { type: Type.STRING, nullable: true },
+  },
+  required: ['type', 'entityType'],
+};
+
+const CHAT_STRUCTURED_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    reply: {
+      type: Type.STRING,
+      description: 'Natural, helpful conversational reply to the user.',
+    },
+    proposedActions: {
+      type: Type.ARRAY,
+      items: CHAT_PROPOSED_ACTION_SCHEMA,
+      description:
+        'Structured app actions to propose for user approval. MUST be empty [] for read-only questions, creator questions, or when asking a clarifying follow-up question.',
+    },
+  },
+  required: ['reply', 'proposedActions'],
+};
+
+function parseStructuredChatResponse(rawText: string): {
+  reply: string;
+  rawProposedActions: RawAiProposedActionInput[];
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {
+      reply: 'I could not generate a response right now. Please try asking again.',
+      rawProposedActions: [],
+    };
+  }
+
+  // Strip optional markdown code fences if an OpenAI-compatible custom provider wraps JSON
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (unfenced.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(unfenced) as {
+        reply?: unknown;
+        proposedActions?: unknown;
+      };
+      if (typeof parsed.reply === 'string' && parsed.reply.trim()) {
+        return {
+          reply: parsed.reply.trim(),
+          rawProposedActions: Array.isArray(parsed.proposedActions)
+            ? (parsed.proposedActions as RawAiProposedActionInput[])
+            : [],
+        };
+      }
+    } catch {
+      // Fall back to returning the plain text reply gracefully
+    }
+  }
+
+  return {
+    reply: trimmed,
+    rawProposedActions: [],
+  };
+}
+
 export async function chatWithKovaAssistant(
   params: {
     message: string;
@@ -477,6 +643,7 @@ export async function chatWithKovaAssistant(
     voiceLanguage: VoiceLanguage;
     categories: PromptCategory[];
     items: PromptItem[];
+    events?: PromptEvent[];
     habits?: PromptHabit[];
     productivity?: PromptProductivitySummary;
     weeklyReviewContext?: string;
@@ -485,12 +652,14 @@ export async function chatWithKovaAssistant(
   runner: AiExecutionRunner = createLegacyGeminiRunner(),
 ): Promise<{
   reply: string;
+  rawProposedActions: RawAiProposedActionInput[];
   updatedSummary?: string | null;
   provider?: string;
   model?: string;
   fallbackUsed?: boolean;
 }> {
   const nowIso = params.clientNowIso || new Date().toISOString();
+  const { localFormatted, isoOffset } = getLocalDateParts(nowIso, params.timezone);
   const prioritizedItems = selectRelevantChatItems(
     params.items,
     params.categories,
@@ -504,6 +673,7 @@ export async function chatWithKovaAssistant(
     categories: params.categories,
     items: params.items,
     displayItems: prioritizedItems,
+    events: params.events,
     habits: params.habits,
     productivity: params.productivity,
   });
@@ -529,8 +699,8 @@ export async function chatWithKovaAssistant(
   }
 
   const sections: string[] = [
-    'You are Kova, a friendly, personal, professional, and proactive Personal AI Assistant created by Nitesh Kumawat for his personal use.',
-    'Keep workspace facts and conversation memory strictly grounded in the sections below.',
+    'You are Kova, a friendly, personal, professional, and intelligent Personal AI Assistant created by Nitesh Kumawat for his personal use.',
+    'You can read the user\'s workspace AND propose real create, edit, and delete actions across tasks, ideas, notes, reminders, events, and categories - ALWAYS waiting for explicit user approval before anything changes.',
     '',
     'IDENTITY & CREATOR:',
     '- If the user asks "Who made you?", "Who created you?", "Who built you?", "Who are you?", or any equivalent question (including in Hindi or Hinglish), respond naturally, warmly, and confidently with:',
@@ -556,13 +726,27 @@ export async function chatWithKovaAssistant(
 
   sections.push(
     '',
-    'RULES:',
-    '1. Answer strictly using the user\'s actual Kova workspace data and this conversation\'s context above. NEVER invent tasks, fake dates, or fabricated stats. If there is no matching data, say so clearly and helpfully.',
-    '2. Reply naturally in the same language the user used (English, Hindi, or Hinglish). Keep responses concise, scannable, warm, and genuinely useful (short paragraphs or compact bullet points using "-" hyphens, never em-dashes).',
-    '3. When listing matching tasks/ideas, mention their category and due date if present.',
-    '4. When asked for focus or workflow advice, give concrete priorities based on overdue items, upcoming deadlines, category load, and habit streaks.',
-    '5. Never claim you already modified or deleted items - remind the user they can apply changes via Quick Capture or Recommendations.',
-    '6. Always maintain Kova\'s personal identity as Nitesh Kumawat\'s personal AI assistant and never attribute your creation to Google, OpenAI, or any other company.',
+    'OUTPUT FORMAT (STRICT JSON):',
+    'Always return a JSON object with keys "reply" (string) and "proposedActions" (array).',
+    '',
+    'APP CONTROL & MANDATORY APPROVAL RULES:',
+    '1. READ-ONLY QUERIES (e.g. "Show me my upcoming events", "What tasks are overdue?", "Find my YouTube ideas"): answer directly in "reply" using real workspace data and set "proposedActions": [].',
+    '2. CREATE / EDIT / DELETE REQUESTS: NEVER execute automatically and NEVER say "Done" or "I have created/updated/deleted it". Instead, put structured action objects in "proposedActions" and in "reply" briefly present what you prepared and ask the user to review and tap Apply to confirm.',
+    '3. MULTIPLE ACTIONS IN ONE MESSAGE: If the user asks for multiple operations in one message (e.g. "Create a task for tomorrow, add an idea about an AI startup, and schedule an event for Sunday"), include ALL of them as separate entries inside "proposedActions".',
+    '4. MISSING REQUIRED FIELDS OR AMBIGUITY: If a required field is missing (for example, the user says "Create an event for Sunday" without giving a title) OR if multiple existing records match an edit/delete target ambiguously, DO NOT guess - ask a short clarifying question in "reply" and set "proposedActions": [].',
+    '5. MULTI-TURN CONVERSATION CONTEXT: Use earlier turns in this chat to combine follow-up answers (e.g. event date + title + location across turns) and to resolve references like "this task", "that event", or "my latest reminder".',
+    `6. EXACT DATE/TIME COMPUTATION: Current local time is ${localFormatted} (${params.timezone}, offset ${isoOffset}).`,
+    '   - For items (task/idea/note/reminder): set dueAt to a full ISO 8601 timestamp with offset (e.g. "2026-12-13T19:00:00+05:30") ONLY when the user mentioned a date or time; otherwise null.',
+    '   - For events: set eventDate as "YYYY-MM-DD" (required), eventTime as 24-hour "HH:MM" (or null if untimed), location, description, links ([{label, url}]), and reminderPreset ("none" | "at_time" | "5m" | "15m" | "30m" | "1h" | "1d" | "custom") + reminderAt ISO if custom.',
+    '7. TARGET IDS FOR UPDATE/DELETE: Always use EXACT real record "id" values from KOVA WORKSPACE CONTEXT above. For bulk deletes (e.g. "Delete my completed tasks"), include every matching real ID in targetIds. NEVER invent or fabricate IDs! Never propose updating or deleting the system "Inbox" category.',
+    '8. Supported action types:',
+    '   - CREATE (entityType="item" or "event")',
+    '   - UPDATE (entityType="item" or "event", with targetId and ONLY the fields changing)',
+    '   - DELETE (entityType="item" or "event", with targetId or targetIds)',
+    '   - CREATE_CATEGORY (entityType="category", with name, optional icon & hex color)',
+    '   - UPDATE_CATEGORY (entityType="category", with targetId, optional name/icon/color)',
+    '   - DELETE_CATEGORY (entityType="category", with targetId)',
+    '9. Reply naturally in the same language the user used (English, Hindi, or Hinglish). Keep replies concise, warm, and scannable using "-" hyphens (never em-dashes).',
   );
 
   const systemInstruction = sections.join('\n');
@@ -572,7 +756,6 @@ export async function chatWithKovaAssistant(
     const text = h.content.trim();
     if (!text) continue;
     const role: 'user' | 'model' = h.role === 'assistant' ? 'model' : 'user';
-    // Ensure multi-turn contents always start with a user turn
     if (turns.length === 0 && role === 'model') continue;
     const prev = turns[turns.length - 1];
     if (prev && prev.role === role) {
@@ -594,10 +777,14 @@ export async function chatWithKovaAssistant(
     systemInstruction,
     contents: turns,
     thinkingLevel: ThinkingLevel.LOW,
+    responseSchema: CHAT_STRUCTURED_RESPONSE_SCHEMA,
   });
 
+  const parsed = parseStructuredChatResponse(result.text || '');
+
   return {
-    reply: result.text || 'I could not generate a response right now. Please try asking again.',
+    reply: parsed.reply,
+    rawProposedActions: parsed.rawProposedActions,
     ...(updatedSummary ? { updatedSummary } : {}),
     provider: result.provider,
     model: result.model,
