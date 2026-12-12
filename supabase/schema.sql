@@ -266,7 +266,9 @@ CREATE POLICY "Users manage own ai messages" ON public.ai_messages
 CREATE TABLE IF NOT EXISTS public.ai_provider_keys (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek')),
+  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek', 'custom')),
+  base_url TEXT,
+  default_model TEXT,
   label TEXT NOT NULL,
   masked_key TEXT NOT NULL,
   encrypted_key TEXT NOT NULL,
@@ -328,7 +330,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_provider_keys_user_provider
 CREATE TABLE IF NOT EXISTS public.ai_provider_settings (
   user_id UUID PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,
   primary_provider TEXT NOT NULL DEFAULT 'gemini'
-    CHECK (primary_provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek')),
+    CHECK (primary_provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek', 'custom')),
   primary_key_id UUID REFERENCES public.ai_provider_keys(id) ON DELETE SET NULL,
   primary_model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
   fallback_chain JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -345,7 +347,7 @@ CREATE TABLE IF NOT EXISTS public.ai_provider_settings (
 CREATE TABLE IF NOT EXISTS public.ai_usage_stats (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek')),
+  provider TEXT NOT NULL CHECK (provider IN ('gemini', 'openai', 'openrouter', 'anthropic', 'deepseek', 'custom')),
   model TEXT NOT NULL,
   request_count INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0),
   success_count INTEGER NOT NULL DEFAULT 0 CHECK (success_count >= 0),
