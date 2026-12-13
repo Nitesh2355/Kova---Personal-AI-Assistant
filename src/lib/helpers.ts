@@ -18,6 +18,27 @@ function getFormatter(
   return fmt;
 }
 
+export function formatCreatedAt(iso: string, timezone: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone,
+      day: '2-digit',
+      month: 'short',
+      year: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const get = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((part) => part.type === type)?.value || '';
+    return `${get('day')} ${get('month').toUpperCase()} ${get('year')} · ${get('hour')}:${get('minute')}`;
+  } catch {
+    return date.toLocaleString('en-GB');
+  }
+}
+
 export function getGreeting(timezone: string): string {
   try {
     const hourStr = getFormatter(`hour:${timezone}`, 'en-US', {
