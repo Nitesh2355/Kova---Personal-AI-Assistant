@@ -1,4 +1,4 @@
-import { ArrowLeft, Check, Loader2, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { ArrowLeft, CalendarDays, Check, Grid2X2, LayoutList, Loader2, Pencil, Plus, Rows3, Trash2, X } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import { useModalBackHandler } from '../hooks/useModalBackHandler.ts';
 import { CATEGORY_COLOR_SWATCHES } from '../lib/helpers.ts';
@@ -28,6 +28,7 @@ interface CategoriesViewProps {
   onEditItem: (item: Item) => void;
   onDeleteItem: (item: Item) => void;
   onSnooze: (reminderId: string, option: '15m' | '1h' | 'tomorrow') => void;
+  onOpenEvents: () => void;
 }
 
 export function CategoriesView({
@@ -45,6 +46,7 @@ export function CategoriesView({
   onEditItem,
   onDeleteItem,
   onSnooze,
+  onOpenEvents,
 }: CategoriesViewProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCat, setEditingCat] = useState<Category | null>(null);
@@ -54,6 +56,10 @@ export function CategoriesView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'grid' | 'list' | 'compact'>(() => {
+    try { return (localStorage.getItem('kova-categories-view') as 'grid' | 'list' | 'compact') || 'grid'; } catch { return 'grid'; }
+  });
+  const changeViewMode = (mode: 'grid' | 'list' | 'compact') => { setViewMode(mode); try { localStorage.setItem('kova-categories-view', mode); } catch { /* storage unavailable */ } };
 
   useModalBackHandler(modalOpen, 'category-modal', () => setModalOpen(false));
 
@@ -367,7 +373,20 @@ export function CategoriesView({
         </button>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs text-ink-muted">View categories</p>
+        <div className="inline-flex items-center gap-1 rounded-xl border border-edge bg-surface p-1" aria-label="Category viewing mode">
+          <button type="button" onClick={() => changeViewMode('grid')} aria-label="Grid view" aria-pressed={viewMode === 'grid'} className={viewMode === 'grid' ? 'h-8 w-9 rounded-lg bg-[#8215F5] text-white flex items-center justify-center' : 'h-8 w-9 rounded-lg text-ink-muted flex items-center justify-center'}><Grid2X2 className="w-4 h-4" /></button>
+          <button type="button" onClick={() => changeViewMode('list')} aria-label="List view" aria-pressed={viewMode === 'list'} className={viewMode === 'list' ? 'h-8 w-9 rounded-lg bg-[#8215F5] text-white flex items-center justify-center' : 'h-8 w-9 rounded-lg text-ink-muted flex items-center justify-center'}><LayoutList className="w-4 h-4" /></button>
+          <button type="button" onClick={() => changeViewMode('compact')} aria-label="Compact view" aria-pressed={viewMode === 'compact'} className={viewMode === 'compact' ? 'h-8 w-9 rounded-lg bg-[#8215F5] text-white flex items-center justify-center' : 'h-8 w-9 rounded-lg text-ink-muted flex items-center justify-center'}><Rows3 className="w-4 h-4" /></button>
+        </div>
+      </div>
+      <button type="button" onClick={onOpenEvents} className="w-full rounded-2xl bg-surface border border-[#8215F5]/35 hover:border-[#8215F5] p-4 flex items-center gap-3 text-left transition-colors">
+        <span className="w-11 h-11 rounded-2xl bg-[#8215F5]/15 text-[#a855f7] flex items-center justify-center"><CalendarDays className="w-5 h-5" /></span>
+        <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-ink">Events</span><span className="block text-xs text-ink-muted mt-1">View and manage your events</span></span>
+        <span className="text-xs font-medium text-accent-soft">Open →</span>
+      </button>
+      <div className={viewMode === 'grid' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3' : 'flex flex-col gap-2'}>
         {categories.map((cat) => {
           const stats = categoryStats.get(cat.id);
           const totalCount = stats?.total ?? 0;
@@ -378,21 +397,21 @@ export function CategoriesView({
           return (
             <div
               key={cat.id}
-              className="rounded-2xl bg-surface border border-edge hover:border-edge-strong p-4 transition-colors flex flex-col justify-between gap-4"
+              className={viewMode === 'grid' ? 'rounded-2xl bg-surface border border-edge hover:border-edge-strong p-4 transition-colors flex flex-col justify-between gap-4' : viewMode === 'list' ? 'rounded-2xl bg-surface border border-edge hover:border-edge-strong p-3 transition-colors flex flex-row items-center justify-between gap-3' : 'rounded-xl bg-surface border border-edge hover:border-edge-strong px-3 py-2 transition-colors flex flex-row items-center justify-between gap-2'}
             >
               <button
                 type="button"
                 onClick={() => onSelectCategory(cat.id)}
-                className="flex items-start gap-3.5 text-left w-full cursor-pointer"
+                className={'flex items-center gap-3.5 text-left min-w-0 cursor-pointer ' + (viewMode === 'grid' ? 'w-full' : 'flex-1')}
               >
                 <div
-                  className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0"
+                  className={(viewMode === 'compact' ? 'w-8 h-8 rounded-lg' : 'w-11 h-11 rounded-2xl') + ' flex items-center justify-center shrink-0'}
                   style={{ backgroundColor: `${cat.color}20` }}
                 >
-                  <CategoryIcon name={cat.icon} className="w-5 h-5" style={{ color: cat.color }} />
+                  <CategoryIcon name={cat.icon} className={viewMode === 'compact' ? 'w-4 h-4' : 'w-5 h-5'} style={{ color: cat.color }} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <h2 className="text-[15px] font-semibold text-ink truncate">{cat.name}</h2>
+                  <h2 className={(viewMode === 'compact' ? 'text-sm' : 'text-[15px]') + ' font-semibold text-ink truncate'}>{cat.name}</h2>
                   <p className="mt-1 text-xs text-ink-muted tabular-nums">
                     {pendingCount} active
                     {ideasCount > 0 ? ` · ${ideasCount} ideas` : ''} · {totalCount} total
@@ -424,7 +443,7 @@ export function CategoriesView({
                   </div>
                 </div>
               ) : (
-                <div className="flex items-center justify-between pt-2 border-t border-edge">
+                <div className={'flex items-center justify-between ' + (viewMode === 'grid' ? 'pt-2 border-t border-edge' : 'shrink-0 gap-2')}>
                   <button
                     type="button"
                     onClick={() => onOpenQuickAddInCategory(cat.id)}
