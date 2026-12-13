@@ -66,7 +66,7 @@ export const ItemRow = memo(function ItemRow({
   return (
     <div
       className={`group relative flex items-start gap-3 rounded-2xl bg-surface border border-edge hover:border-edge-strong transition-colors duration-150 ${
-        compact ? 'px-3.5 py-3' : 'px-4 py-3.5'
+        compact ? 'px-3.5 pt-3 pb-7' : 'px-4 pt-3.5 pb-7'
       }`}
     >
       {/* Left control: Checkbox for task/reminder, subtle icon for idea/note */}
@@ -194,14 +194,29 @@ export const ItemRow = memo(function ItemRow({
             </>
           )}
         </div>
-        <div className="mt-1 flex justify-end">
+
+      </div>
+
+      {/* Original creation / completion timestamps, anchored to card edges */}
+      <div className="pointer-events-none absolute bottom-2 left-4 right-4 flex items-center justify-between gap-2">
+        {isCompleted && (
           <span
-            className="text-[10px] sm:text-[11px] font-medium tracking-[0.04em] text-ink-faint/75 tabular-nums"
+            className="text-[9px] font-medium tracking-[0.035em] text-ink-faint/75 tabular-nums"
             title={`Created ${new Date(item.createdAt).toLocaleString()}`}
           >
-            {formatCreatedAt(item.createdAt, timezone)}
+            CR · {formatCreatedAt(item.createdAt, timezone)}
           </span>
-        </div>
+        )}
+        <span
+          className="ml-auto text-[9px] font-medium tracking-[0.035em] text-ink-faint/75 tabular-nums text-right"
+          title={isCompleted && item.completedAt
+            ? `Completed ${new Date(item.completedAt).toLocaleString()}`
+            : `Created ${new Date(item.createdAt).toLocaleString()}`}
+        >
+          {isCompleted && item.completedAt
+            ? `DN · ${formatCreatedAt(item.completedAt, timezone)}`
+            : formatCreatedAt(item.createdAt, timezone)}
+        </span>
       </div>
 
       {/* Right actions */}
