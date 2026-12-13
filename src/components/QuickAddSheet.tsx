@@ -22,6 +22,7 @@ import {
 } from '../lib/dateTimeParts.ts';
 import {
   CATEGORY_COLOR_SWATCHES,
+  formatCreatedAt,
   formatFriendlyDue,
   suggestCategoryId,
 } from '../lib/helpers.ts';
@@ -993,6 +994,18 @@ export function QuickAddSheet({
             <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
               {formError}
             </p>
+          )}
+
+          {/* Original creation timestamp; never changes when editing */}
+          {editingItem && (
+            <div className="flex justify-end -mb-2">
+              <span
+                className="text-[10px] font-medium tracking-[0.04em] text-ink-faint/75 tabular-nums"
+                title={`Created ${new Date(editingItem.createdAt).toLocaleString()}`}
+              >
+                Created · {formatCreatedAt(editingItem.createdAt, tz)}
+              </span>
+            </div>
           )}
 
           {/* Footer actions */}
