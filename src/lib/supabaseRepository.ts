@@ -268,6 +268,15 @@ const DEFAULT_CATEGORIES: Array<{
 // Client-side 20s voice dedup cache to prevent repeated voice processing duplicates
 const recentVoiceCreates = new Map<string, { itemId: string; ts: number }>();
 
+// For timed tasks, keep the notification at the chosen time but make the
+// task deadline the end of that same local calendar day.
+function getEndOfLocalDayIso(value: string | Date): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw new Error('Invalid task date.');
+  date.setHours(23, 59, 59, 999);
+  return date.toISOString();
+}
+
 export function computeNextOccurrence(
   currentIso: string,
   recurrence: RecurrenceType,
@@ -590,7 +599,12 @@ export const supabaseRepo = {
     },
   ): Promise<{ item: Item; deduplicated: boolean }> {
     const cleanTitle = payload.title.trim();
-    const dueAt = payload.dueAt ? new Date(payload.dueAt).toISOString() : null;
+    const reminderAt = payload.dueAt ? new Date(payload.dueAt).toISOString() : null;
+    const dueAt = reminderAt
+      ? payload.hasExplicitTime
+        ? getEndOfLocalDayIso(reminderAt)
+        : reminderAt
+      : null;
 
     if (payload.deduplicate) {
       const now = Date.now();
@@ -658,12 +672,12 @@ export const supabaseRepo = {
     const itemRow = createdRow as ItemRow;
 
     const remindersToInsert: Array<Record<string, unknown>> = [];
-    if (dueAt) {
+    if (reminderAt) {
       const rec = payload.recurrence || 'none';
       remindersToInsert.push({
         user_id: userId,
         item_id: itemRow.id,
-        scheduled_at: dueAt,
+        scheduled_at: reminderAt,
         recurrence: rec,
         recurrence_interval_days:
           rec === 'custom' ? Math.max(1, Math.min(365, payload.recurrenceIntervalDays || 2)) : null,
@@ -768,7 +782,7 @@ export const supabaseRepo = {
             .eq('user_id', userId);
           dbPatch.status = 'pending';
           dbPatch.completed_at = null;
-          dbPatch.due_at = nextIso;
+          dbPatch.due_at = getEndOfLocalDayIso(nextIso);
         }
       } else {
         dbPatch.status = patch.status;
@@ -791,8 +805,10 @@ export const supabaseRepo = {
         dbPatch.has_explicit_time = false;
         await supabase.from('reminders').delete().eq('item_id', item.id).eq('user_id', userId);
       } else {
-        const iso = new Date(patch.dueAt).toISOString();
-        dbPatch.due_at = iso;
+        const reminderIso = new Date(patch.dueAt).toISOString();
+        const hasExplicitTime = patch.hasExplicitTime ?? item.hasExplicitTime;
+        const dueIso = hasExplicitTime ? getEndOfLocalDayIso(reminderIso) : reminderIso;
+        dbPatch.due_at = dueIso;
         if (patch.hasExplicitTime !== undefined) {
           dbPatch.has_explicit_time = patch.hasExplicitTime;
         }
@@ -805,7 +821,7 @@ export const supabaseRepo = {
           await supabase
             .from('reminders')
             .update({
-              scheduled_at: iso,
+              scheduled_at: reminderIso,
               recurrence: rec,
               recurrence_interval_days: intervalDays,
               delivery_status: 'scheduled',
@@ -818,7 +834,7 @@ export const supabaseRepo = {
           await supabase.from('reminders').insert({
             user_id: userId,
             item_id: item.id,
-            scheduled_at: iso,
+            scheduled_at: reminderIso,
             recurrence: rec,
             recurrence_interval_days: intervalDays,
             delivery_status: 'scheduled',
