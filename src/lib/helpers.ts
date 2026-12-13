@@ -25,7 +25,7 @@ export function formatCreatedAt(iso: string, timezone: string): string {
     const parts = new Intl.DateTimeFormat('en-GB', {
       timeZone: timezone,
       day: '2-digit',
-      month: 'short',
+      month: '2-digit',
       year: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
@@ -33,7 +33,7 @@ export function formatCreatedAt(iso: string, timezone: string): string {
     }).formatToParts(date);
     const get = (type: Intl.DateTimeFormatPartTypes) =>
       parts.find((part) => part.type === type)?.value || '';
-    return `${get('day')} ${get('month').toUpperCase()} ${get('year')} · ${get('hour')}:${get('minute')}`;
+    return `${get('day')}-${get('month')}-${get('year')} ${get('hour')}:${get('minute')}`;
   } catch {
     return date.toLocaleString('en-GB');
   }
