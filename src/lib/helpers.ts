@@ -80,9 +80,9 @@ export function isItemOverdue(item: Item, timezone: string): boolean {
   const due = new Date(item.dueAt);
   if (Number.isNaN(due.getTime())) return false;
   const now = new Date();
-  if (item.hasExplicitTime) {
-    return due.getTime() < now.getTime();
-  }
+  // A task's selected time is its reminder/notification time, not its
+  // expiry time. Keep it in Today for the entire local calendar day and
+  // mark it overdue only after that day has ended.
   return getYmdInTimezone(due, timezone) < getYmdInTimezone(now, timezone);
 }
 
