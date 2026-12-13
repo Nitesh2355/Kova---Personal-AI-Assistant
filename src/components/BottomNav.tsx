@@ -30,17 +30,17 @@ export const BottomNav = memo(function BottomNav({
         type="button"
         onClick={() => onSelectTab(item.id)}
         aria-current={isActive ? 'page' : undefined}
-        className={`flex flex-col items-center justify-center min-h-[60px] min-w-[56px] gap-1.5 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8215F5] rounded-xl cursor-pointer ${
+        className={`flex flex-col items-center justify-center min-h-[48px] min-w-[56px] gap-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8215F5] rounded-xl cursor-pointer ${
           isActive ? 'text-accent-soft' : 'text-ink-muted hover:text-ink'
         }`}
       >
         <Icon
           active={isActive}
-          className={`w-[24px] h-[24px] transition-transform duration-150 ${
+          className={`w-[21px] h-[21px] transition-transform duration-150 ${
             isActive ? 'scale-105' : ''
           }`}
         />
-        <span className="text-[12px] font-medium leading-none tracking-tight whitespace-nowrap">
+        <span className="text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
           {item.label}
         </span>
       </button>
@@ -54,7 +54,7 @@ export const BottomNav = memo(function BottomNav({
     >
       <div className="relative mx-auto w-full max-w-[460px] md:px-4 pointer-events-auto">
         {/* Elevated central floating + button with subtle purple ambient glow */}
-        <div className="absolute left-1/2 -top-8 -translate-x-1/2 z-20">
+        <div className="absolute left-1/2 -top-6 -translate-x-1/2 z-20">
           <div
             aria-hidden="true"
             className="pointer-events-none absolute -inset-3 rounded-full bg-[radial-gradient(circle,rgba(130,21,245,0.34)_0%,rgba(130,21,245,0)_70%)]"
@@ -64,14 +64,14 @@ export const BottomNav = memo(function BottomNav({
             onClick={onOpenQuickAdd}
             aria-label="Quick add task, idea, note, or reminder"
             title="Quick Add (N)"
-            className="relative w-[70px] h-[70px] rounded-full bg-[#8215F5] hover:bg-[#9333FA] active:scale-95 text-white flex items-center justify-center shadow-[0_8px_26px_rgba(130,21,245,0.48),0_2px_10px_rgba(0,0,0,0.36)] ring-4 ring-canvas transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C4A5FF] cursor-pointer"
+            className="relative w-[58px] h-[58px] rounded-full bg-[#8215F5] hover:bg-[#9333FA] active:scale-95 text-white flex items-center justify-center shadow-[0_8px_26px_rgba(130,21,245,0.48),0_2px_10px_rgba(0,0,0,0.36)] ring-4 ring-canvas transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C4A5FF] cursor-pointer"
           >
-            <Plus className="w-8 h-8" strokeWidth={2.5} />
+            <Plus className="w-7 h-7" strokeWidth={2.5} />
           </button>
         </div>
 
         {/* Bar container with true smooth curved frosted-glass cutout */}
-        <div className="relative h-[82px] w-full md:rounded-2xl overflow-visible">
+        <div className="relative h-[66px] w-full md:rounded-2xl overflow-visible">
           {/* Normalized SVG clipPath matching the curved notch contour for backdrop-filter */}
           <svg
             width="0"
@@ -94,7 +94,7 @@ export const BottomNav = memo(function BottomNav({
 
           {/* Glass sheen, subtle purple ambient spill, thin border, top specular highlight & soft dock shadow */}
           <svg
-            viewBox="0 0 420 82"
+            viewBox="0 0 420 66"
             preserveAspectRatio="none"
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 w-full h-full md:rounded-2xl drop-shadow-[0_-6px_18px_var(--nav-shadow)]"
@@ -119,7 +119,7 @@ export const BottomNav = memo(function BottomNav({
 
             {/* Subtle glass depth sheen & ambient purple light under the + button */}
             <path
-              d="M 0,18 Q 0,0 14,0 L 154,0 C 168,0 174,5 180,19 C 188,36 198,44 210,44 C 222,44 232,36 240,19 C 246,5 252,0 266,0 L 406,0 Q 420,0 420,18 L 420,82 L 0,82 Z"
+              d="M 0,14 Q 0,0 14,0 L 154,0 C 168,0 174,4 180,15 C 188,29 198,35 210,35 C 222,35 232,29 240,15 C 246,4 252,0 266,0 L 406,0 Q 420,0 420,14 L 420,66 L 0,66 Z"
               fill="url(#kova-dock-sheen)"
             />
             <path
@@ -129,7 +129,7 @@ export const BottomNav = memo(function BottomNav({
 
             {/* Thin low-opacity dock border */}
             <path
-              d="M 0.5,18 Q 0.5,0.5 14,0.5 L 154,0.5 C 168,0.5 174,5.5 180,19.5 C 188,36.5 198,44.5 210,44.5 C 222,44.5 232,36.5 240,19.5 C 246,5.5 252,0.5 266,0.5 L 406,0.5 Q 419.5,0.5 419.5,18 L 419.5,81.5 L 0.5,81.5 Z"
+              d="M 0.5,14 Q 0.5,0.5 14,0.5 L 154,0.5 C 168,0.5 174,4.5 180,15.5 C 188,29.5 198,35.5 210,35.5 C 222,35.5 232,29.5 240,15.5 C 246,4.5 252,0.5 266,0.5 L 406,0.5 Q 419.5,0.5 419.5,14 L 419.5,65.5 L 0.5,65.5 Z"
               fill="none"
               stroke="var(--dock-border)"
               strokeWidth="1"
@@ -138,7 +138,7 @@ export const BottomNav = memo(function BottomNav({
 
             {/* Subtle top-edge glass highlight along the upper lip & curved notch */}
             <path
-              d="M 2,18 Q 2,1 14,1 L 154,1 C 168,1 174,6 180,20 C 188,37 198,45 210,45 C 222,45 232,37 240,20 C 246,6 252,1 266,1 L 406,1 Q 418,1 418,18"
+              d="M 2,14 Q 2,1 14,1 L 154,1 C 168,1 174,5 180,16 C 188,30 198,36 210,36 C 222,36 232,30 240,16 C 246,5 252,1 266,1 L 406,1 Q 418,1 418,14"
               fill="none"
               stroke="url(#kova-dock-top-highlight)"
               strokeWidth="1"
