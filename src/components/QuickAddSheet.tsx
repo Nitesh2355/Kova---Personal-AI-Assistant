@@ -996,20 +996,28 @@ export function QuickAddSheet({
             </p>
           )}
 
-          {/* Original creation timestamp; never changes when editing */}
+          {/* Creation and completion metadata, kept clear of the action buttons */}
           {editingItem && (
-            <div className="flex justify-end -mb-2">
+            <div className="flex items-center justify-between gap-3 mt-2 mb-1 px-1">
               <span
-                className="text-[10px] font-medium tracking-[0.04em] text-ink-faint/75 tabular-nums"
+                className="text-[9px] font-medium tracking-[0.025em] text-ink-faint/75 tabular-nums"
                 title={`Created ${new Date(editingItem.createdAt).toLocaleString()}`}
               >
-                Created · {formatCreatedAt(editingItem.createdAt, tz)}
+                CR · {formatCreatedAt(editingItem.createdAt, tz)}
               </span>
+              {editingItem.completedAt && (
+                <span
+                  className="text-[9px] font-medium tracking-[0.025em] text-ink-faint/75 tabular-nums text-right"
+                  title={`Completed ${new Date(editingItem.completedAt).toLocaleString()}`}
+                >
+                  DN · {formatCreatedAt(editingItem.completedAt, tz)}
+                </span>
+              )}
             </div>
           )}
 
           {/* Footer actions */}
-          <div className="flex items-center justify-between gap-3 pt-1">
+          <div className="flex items-center justify-between gap-3 pt-2">
             {editingItem && onDeleteItem ? (
               <button
                 type="button"
