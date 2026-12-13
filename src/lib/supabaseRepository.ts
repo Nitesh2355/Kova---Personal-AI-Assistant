@@ -268,15 +268,6 @@ const DEFAULT_CATEGORIES: Array<{
 // Client-side 20s voice dedup cache to prevent repeated voice processing duplicates
 const recentVoiceCreates = new Map<string, { itemId: string; ts: number }>();
 
-// For timed tasks, keep the notification at the chosen time but make the
-// task deadline the end of that same local calendar day.
-function getEndOfLocalDayIso(value: string | Date): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) throw new Error('Invalid task date.');
-  date.setHours(23, 59, 59, 999);
-  return date.toISOString();
-}
-
 export function computeNextOccurrence(
   currentIso: string,
   recurrence: RecurrenceType,
@@ -600,11 +591,7 @@ export const supabaseRepo = {
   ): Promise<{ item: Item; deduplicated: boolean }> {
     const cleanTitle = payload.title.trim();
     const reminderAt = payload.dueAt ? new Date(payload.dueAt).toISOString() : null;
-    const dueAt = reminderAt
-      ? payload.hasExplicitTime
-        ? getEndOfLocalDayIso(reminderAt)
-        : reminderAt
-      : null;
+    const dueAt = reminderAt;
 
     if (payload.deduplicate) {
       const now = Date.now();
@@ -782,7 +769,7 @@ export const supabaseRepo = {
             .eq('user_id', userId);
           dbPatch.status = 'pending';
           dbPatch.completed_at = null;
-          dbPatch.due_at = getEndOfLocalDayIso(nextIso);
+          dbPatch.due_at = nextIso;
         }
       } else {
         dbPatch.status = patch.status;
@@ -806,9 +793,7 @@ export const supabaseRepo = {
         await supabase.from('reminders').delete().eq('item_id', item.id).eq('user_id', userId);
       } else {
         const reminderIso = new Date(patch.dueAt).toISOString();
-        const hasExplicitTime = patch.hasExplicitTime ?? item.hasExplicitTime;
-        const dueIso = hasExplicitTime ? getEndOfLocalDayIso(reminderIso) : reminderIso;
-        dbPatch.due_at = dueIso;
+        dbPatch.due_at = reminderIso;
         if (patch.hasExplicitTime !== undefined) {
           dbPatch.has_explicit_time = patch.hasExplicitTime;
         }
