@@ -1189,11 +1189,22 @@ export async function handleAiActionsExecute(req: ApiRequest, res: ApiResponse):
 
   try {
     const body = ctx.body;
-    const proposalId = typeof body.proposalId === 'string' ? body.proposalId.trim() : '';
-    const expiresAt = typeof body.expiresAt === 'string' ? body.expiresAt.trim() : '';
-    const approvalToken = typeof body.approvalToken === 'string' ? body.approvalToken.trim() : '';
-    const actions = Array.isArray(body.actions)
-      ? (body.actions as AiActionProposalBundle['actions'])
+    // The client sends { proposal, approvedActionIds }. Also accept the legacy
+    // flattened shape so older clients remain compatible during deployment.
+    const proposalPayload =
+      body.proposal && typeof body.proposal === 'object' && !Array.isArray(body.proposal)
+        ? (body.proposal as Record<string, unknown>)
+        : body;
+    const proposalId =
+      typeof proposalPayload.proposalId === 'string' ? proposalPayload.proposalId.trim() : '';
+    const expiresAt =
+      typeof proposalPayload.expiresAt === 'string' ? proposalPayload.expiresAt.trim() : '';
+    const approvalToken =
+      typeof proposalPayload.approvalToken === 'string'
+        ? proposalPayload.approvalToken.trim()
+        : '';
+    const actions = Array.isArray(proposalPayload.actions)
+      ? (proposalPayload.actions as AiActionProposalBundle['actions'])
       : [];
     const approvedActionIds = Array.isArray(body.approvedActionIds)
       ? body.approvedActionIds.filter((id): id is string => typeof id === 'string')
