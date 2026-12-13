@@ -431,14 +431,23 @@ export default function App() {
           ].filter(Boolean);
           const subtitle = subtitleParts.join(' · ') || 'Event';
           showToast(`Event: ${ev.title}`, subtitle, true);
-          if (ws.profile.notificationsEnabled) {
-            void showNotification(`Event: ${ev.title}`, subtitle, `kova-event-${ev.id}`);
-          }
+
+          // Only mark an event reminder as delivered after the OS/browser
+          // confirms that a system notification was successfully shown.
+          // Otherwise leave it pending so it can retry on the next check.
+          if (!ws.profile.notificationsEnabled) continue;
+          const notificationShown = await showNotification(
+            `Event: ${ev.title}`,
+            subtitle,
+            `kova-event-${ev.id}`,
+          );
+          if (!notificationShown) continue;
+
           try {
             await eventsRepo.markReminderDelivered(signedInUserId, ev.id);
             deliveredEventIds.add(ev.id);
           } catch {
-            // ignore transient update error
+            // Leave it pending; a later check can retry the delivery marker.
           }
         }
       }
@@ -453,10 +462,23 @@ export default function App() {
       }
     };
 
+    // Check immediately after login/load, then every 30 seconds while Kova is open.
+    void checkDue();
     const interval = setInterval(() => {
       void checkDue();
     }, 30_000);
-    return () => clearInterval(interval);
+
+    // Mobile browsers may suspend timers in the background. Re-check as soon
+    // as the user returns to Kova so overdue reminders are not missed.
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') void checkDue();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [signedInUserId, showNotification, showToast]);
 
   // Initialize History API root state when workspace is ready & handle browser/Android Back button
