@@ -1873,6 +1873,7 @@ export default function App() {
             onEditItem={openEditItem}
             onDeleteItem={handleDeleteItem}
             onSnooze={handleSnooze}
+            onOpenEvents={() => navigateToTab('events')}
           />
         )}
 
