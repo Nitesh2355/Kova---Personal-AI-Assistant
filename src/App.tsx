@@ -423,18 +423,19 @@ export default function App() {
         if (!ev.reminderEnabled || !ev.reminderAt || ev.reminderDeliveredAt) continue;
         const targetMs = Date.parse(ev.reminderAt);
         const dedupKey = `event:${ev.id}:${ev.reminderAt}`;
-        if (!Number.isNaN(targetMs) && targetMs <= now && !alertedReminderIdsRef.current.has(dedupKey)) {
-          alertedReminderIdsRef.current.add(dedupKey);
+        if (!Number.isNaN(targetMs) && targetMs <= now) {
+          const firstAlert = !alertedReminderIdsRef.current.has(dedupKey);
           const subtitleParts = [
             ev.eventTime ? formatEventTimeDisplay(ev.eventTime) : 'All day',
             ev.location ? ev.location : null,
           ].filter(Boolean);
           const subtitle = subtitleParts.join(' · ') || 'Event';
-          showToast(`Event: ${ev.title}`, subtitle, true);
+          if (firstAlert) {
+            alertedReminderIdsRef.current.add(dedupKey);
+            showToast(`Event: ${ev.title}`, subtitle, true);
+          }
 
-          // Only mark an event reminder as delivered after the OS/browser
-          // confirms that a system notification was successfully shown.
-          // Otherwise leave it pending so it can retry on the next check.
+          // Retry system delivery on later checks until the browser confirms it.
           if (!ws.profile.notificationsEnabled) continue;
           const notificationShown = await showNotification(
             `Event: ${ev.title}`,
