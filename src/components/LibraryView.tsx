@@ -104,6 +104,8 @@ export function LibraryView({
         return true;
       })
       .sort((a, b) => {
+        // Keep active work above completed work in the combined task views.
+        if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
         if (state.sort === 'title') {
           return a.title.localeCompare(b.title);
         }
