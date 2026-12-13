@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { memo, useState } from 'react';
 import {
+  formatCreatedAt,
   formatFriendlyDue,
   formatRecurrenceLabel,
   isItemOverdue,
@@ -192,6 +193,14 @@ export const ItemRow = memo(function ItemRow({
               <span className="text-ink-muted">{item.reminders.length} reminders</span>
             </>
           )}
+        </div>
+        <div className="mt-1 flex justify-end">
+          <span
+            className="text-[10px] sm:text-[11px] font-medium tracking-[0.04em] text-ink-faint/75 tabular-nums"
+            title={`Created ${new Date(item.createdAt).toLocaleString()}`}
+          >
+            {formatCreatedAt(item.createdAt, timezone)}
+          </span>
         </div>
       </div>
 
