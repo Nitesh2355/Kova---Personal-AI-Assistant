@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { aiApi } from '../lib/api.ts';
+import { supabase } from '../lib/supabase.ts';
 import {
   chatHistoryRepo,
   CONVERSATIONS_PAGE_SIZE,
@@ -208,6 +209,48 @@ export function useChatHistory(params: { userId: string | null; enabled: boolean
       cancelled = true;
     };
   }, [userId, enabled, loadConversationMessagesPage1]);
+
+  // Keep chat history synchronized across phone, desktop, and other signed-in devices.
+  useEffect(() => {
+    if (!userId || !enabled || !cloudReady) return;
+    let active = true;
+    const channel = supabase
+      .channel(`kova-chat-history-${userId}`)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'ai_conversations',
+        filter: `user_id=eq.${userId}`,
+      }, async () => {
+        try {
+          const res = await chatHistoryRepo.listConversations(userId, {
+            limit: Math.max(CONVERSATIONS_PAGE_SIZE, conversationsRef.current.length),
+          });
+          if (!active) return;
+          setConversations(res.conversations);
+          setHasMoreConversations(res.hasMore);
+        } catch {
+          // A transient realtime refresh should not interrupt the current chat.
+        }
+      })
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'ai_messages',
+        filter: `user_id=eq.${userId}`,
+      }, async (payload) => {
+        const row = (payload.new || payload.old) as { conversation_id?: string } | undefined;
+        const conversationId = row?.conversation_id;
+        if (!active || !conversationId || activeConversationIdRef.current !== conversationId) return;
+        await loadConversationMessagesPage1(userId, conversationId);
+      })
+      .subscribe();
+
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [userId, enabled, cloudReady, loadConversationMessagesPage1]);
 
   const selectConversation = useCallback(
     async (conversationId: string) => {
