@@ -239,6 +239,7 @@ export interface RawAiProposedActionInput {
   categoryId?: string | null;
   categoryName?: string | null;
   dueAt?: string | null;
+  isReminderRequest?: boolean | null;
   clearDueAt?: boolean | null;
   hasExplicitTime?: boolean | null;
   isFavourite?: boolean | null;
@@ -1047,7 +1048,7 @@ export function buildValidatedActionProposalBundle(params: {
           patch.hasExplicitTime = raw.hasExplicitTime !== false;
           diffs.push({
             field: 'dueAt',
-            label: existing.itemType === 'reminder' ? 'Reminder time' : 'Due date & time',
+            label: raw.isReminderRequest || existing.itemType === 'reminder' ? 'Reminder time' : 'Due date & time',
             before: formatIsoForDisplay(existing.dueAt, tz),
             after: formatIsoForDisplay(nextIso, tz),
           });
@@ -1086,7 +1087,7 @@ export function buildValidatedActionProposalBundle(params: {
         actionId,
         type: 'UPDATE',
         entityType: 'item',
-        destinationLabel: `${typeLabel}s · ${currentCatName}`,
+        destinationLabel: raw.isReminderRequest ? `Reminders · ${currentCatName}` : `${typeLabel}s · ${currentCatName}`,
         recordTitle: existing.title,
         summary: `Update ${existing.itemType} "${existing.title}"`,
         isDestructive: false,
