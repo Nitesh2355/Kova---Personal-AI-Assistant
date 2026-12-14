@@ -141,6 +141,45 @@ export function setLastActiveConversationId(userId: string, conversationId: stri
   }
 }
 
+async function migrateLocalHistoryToCloud(userId: string): Promise<void> {
+  const localConversations = readLocal<AiConversation[]>(localConversationsKey(userId), []);
+  if (localConversations.length === 0) return;
+
+  // Preserve existing device-local conversations and messages when cloud history is first enabled.
+  for (const conv of localConversations) {
+    const { error: convError } = await supabase.from('ai_conversations').upsert({
+      id: conv.id,
+      user_id: userId,
+      title: conv.title || 'New chat',
+      summary: conv.summary || '',
+      summary_message_count: conv.summaryMessageCount || 0,
+      message_count: conv.messageCount || 0,
+      last_message_at: conv.lastMessageAt || conv.updatedAt || conv.createdAt,
+      created_at: conv.createdAt,
+      updated_at: conv.updatedAt || conv.createdAt,
+    }, { onConflict: 'id', ignoreDuplicates: true });
+    if (convError) throw new Error(convError.message || 'Could not migrate local chat history.');
+
+    const localMessages = readLocal<AiChatMessage[]>(localMessagesKey(userId, conv.id), []);
+    for (const msg of localMessages) {
+      const { error: messageError } = await supabase.from('ai_messages').upsert({
+        id: msg.id,
+        conversation_id: conv.id,
+        user_id: userId,
+        role: msg.role,
+        content: msg.content.slice(0, MAX_STORED_MESSAGE_CHARS),
+        client_message_id: msg.clientMessageId || msg.id,
+        created_at: msg.createdAt,
+      }, { onConflict: 'id', ignoreDuplicates: true });
+      if (messageError) throw new Error(messageError.message || 'Could not migrate local chat messages.');
+    }
+  }
+
+  // Remove local copies only after every conversation and message was safely uploaded.
+  for (const conv of localConversations) removeLocal(localMessagesKey(userId, conv.id));
+  removeLocal(localConversationsKey(userId));
+}
+
 export const chatHistoryRepo = {
   async listConversations(
     userId: string,
@@ -163,6 +202,24 @@ export const chatHistoryRepo = {
     }
 
     const { data, error } = await query;
+
+    if (!error) {
+      await migrateLocalHistoryToCloud(userId);
+      // Re-read after migration so this device immediately sees its imported local chats.
+      const { data: refreshed, error: refreshError } = await supabase
+        .from('ai_conversations')
+        .select('id, user_id, title, summary, summary_message_count, message_count, last_message_at, created_at, updated_at')
+        .eq('user_id', userId)
+        .order('last_message_at', { ascending: false })
+        .limit(fetchCount);
+      if (refreshError) throw new Error(refreshError.message || 'Could not refresh migrated chat history.');
+      const refreshedRows = (refreshed as ConversationRow[]) || [];
+      return {
+        conversations: refreshedRows.slice(0, limit).map(mapConversation),
+        hasMore: refreshedRows.length > limit,
+        cloudReady: true,
+      };
+    }
 
     if (error) {
       if (isMissingTable(error)) {
