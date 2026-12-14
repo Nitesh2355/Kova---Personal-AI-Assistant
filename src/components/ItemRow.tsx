@@ -155,7 +155,7 @@ export const ItemRow = memo(function ItemRow({
                 ·
               </span>
               <span
-                className={`inline-flex items-center gap-1 ${
+                className={`inline-flex max-w-full flex-nowrap items-center gap-1 whitespace-nowrap text-[12px] leading-none tabular-nums ${
                   overdue && !isCompleted
                     ? 'text-rose-500 dark:text-rose-400 font-medium'
                     : isCompleted
@@ -164,11 +164,11 @@ export const ItemRow = memo(function ItemRow({
                 }`}
               >
                 {item.itemType === 'reminder' ? (
-                  <Bell className="w-3 h-3" />
+                  <Bell className="w-3 h-3 shrink-0 self-center" />
                 ) : (
-                  <Clock className="w-3 h-3" />
+                  <Clock className="w-3 h-3 shrink-0 self-center" />
                 )}
-                {overdue && !isCompleted ? `Overdue · ${dueText}` : dueText}
+                <span className="whitespace-nowrap">{overdue && !isCompleted ? `Overdue · ${dueText}` : dueText}</span>
               </span>
             </>
           )}
