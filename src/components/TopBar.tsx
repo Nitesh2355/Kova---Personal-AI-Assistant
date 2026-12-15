@@ -27,7 +27,7 @@ export function TopBar({
   onGoHome,
 }: TopBarProps) {
   return (
-    <header className="sticky top-0 z-20 bg-canvas/85 backdrop-blur-md border-b border-edge">
+    <header className="sticky top-0 z-30 bg-white dark:bg-[#14141c] border-b border-edge shadow-[0_2px_8px_rgba(17,17,26,0.06)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.22)]">
       <div className="w-full max-w-6xl mx-auto h-14 lg:h-16 px-4 sm:px-6 lg:px-10 flex items-center justify-between gap-4">
         {/* Mobile/Tablet (<1024px): Kova logo & wordmark; Desktop (>=1024px): current view label */}
         <button
