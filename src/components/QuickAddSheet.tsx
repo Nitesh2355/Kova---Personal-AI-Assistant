@@ -247,9 +247,14 @@ export function QuickAddSheet({
       setTitle('');
       setDescription('');
       setShowDescription(false);
-      const initialCat = defaultCategoryId || inboxCat?.id || '';
+      // Honour the category context supplied by the Categories screen.
+      // Fall back to Inbox only when no valid category was provided.
+      const contextualCategory = defaultCategoryId
+        ? categories.find((category) => category.id === defaultCategoryId)
+        : null;
+      const initialCat = contextualCategory?.id || inboxCat?.id || '';
       setCategoryId(initialCat);
-      setCategoryTouched(Boolean(defaultCategoryId));
+      setCategoryTouched(Boolean(contextualCategory));
       setSuggestedCatId(null);
       setDueAtIso(null);
       setShowSchedule(defaultItemType === 'reminder');
