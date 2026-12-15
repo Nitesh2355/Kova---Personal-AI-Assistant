@@ -114,24 +114,6 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-/* Mobile bottom navigation frosted-glass surface with backdrop-filter fallback */
-.kova-glass-dock {
-  background-color: var(--dock-glass-fallback);
-  -webkit-clip-path: url(#kova-dock-clip);
-  clip-path: url(#kova-dock-clip);
-  transform: translateZ(0);
-  contain: layout style paint;
-  box-shadow: 0 -8px 28px var(--nav-shadow);
-}
-
-@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .kova-glass-dock {
-    background-color: var(--dock-glass-bg);
-    -webkit-backdrop-filter: blur(5px) saturate(105%);
-    backdrop-filter: blur(5px) saturate(105%);
-  }
-}
-
 /* Adaptive sleek scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
