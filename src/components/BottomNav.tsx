@@ -31,7 +31,7 @@ export const BottomNav = memo(function BottomNav({
         onClick={() => onSelectTab(item.id)}
         aria-current={isActive ? 'page' : undefined}
         className={`flex flex-col items-center justify-center min-h-[48px] min-w-[56px] gap-1 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8215F5] rounded-xl cursor-pointer ${
-          isActive ? 'text-accent-soft' : 'text-ink-muted hover:text-ink'
+          isActive ? 'text-[#8215F5]' : 'text-[#777777] hover:text-[#555555] dark:text-[#85858F] dark:hover:text-[#B5B5C0]'
         }`}
       >
         <Icon
