@@ -191,7 +191,7 @@ export function CategoriesView({
               className="h-9 px-3.5 rounded-xl bg-[#8215F5] hover:bg-[#9333FA] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add item
+              Add task
             </button>
           </div>
         </div>
@@ -460,7 +460,7 @@ export function CategoriesView({
                     className="text-xs font-medium text-accent-soft hover:text-ink inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    Add item
+                    Add task
                   </button>
 
                   <div className="flex items-center gap-1">
