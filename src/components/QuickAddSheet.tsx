@@ -277,7 +277,11 @@ export function QuickAddSheet({
   }, [open, editingItem?.id, autoStartVoice, defaultCategoryId, defaultItemType]);
 
   useEffect(() => {
-    if (editingItem || categoryTouched) return;
+    // A category explicitly supplied by the Categories screen always wins.
+    // On the first render categoryTouched is still false until the open effect
+    // runs, so checking only categoryTouched lets this effect overwrite the
+    // requested category with Inbox during that initial render.
+    if (editingItem || categoryTouched || defaultCategoryId) return;
     const suggested = suggestCategoryId(`${title} ${description}`, categories);
     setSuggestedCatId(suggested);
     if (suggested) {
@@ -285,7 +289,7 @@ export function QuickAddSheet({
     } else if (inboxCat) {
       setCategoryId(inboxCat.id);
     }
-  }, [title, description, categories, categoryTouched, editingItem, inboxCat]);
+  }, [title, description, categories, categoryTouched, editingItem, inboxCat, defaultCategoryId]);
 
   useEffect(() => {
     if (!open) return;
