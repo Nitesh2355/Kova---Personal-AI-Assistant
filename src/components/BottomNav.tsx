@@ -70,82 +70,8 @@ export const BottomNav = memo(function BottomNav({
           </button>
         </div>
 
-        {/* Bar container with true smooth curved frosted-glass cutout */}
-        <div className="relative h-[66px] w-full md:rounded-2xl overflow-visible">
-          {/* Normalized SVG clipPath matching the curved notch contour for backdrop-filter */}
-          <svg
-            width="0"
-            height="0"
-            aria-hidden="true"
-            className="absolute pointer-events-none"
-          >
-            <defs>
-              <clipPath id="kova-dock-clip" clipPathUnits="objectBoundingBox">
-                <path d="M 0,0.212121 Q 0,0 0.033333,0 L 0.366667,0 C 0.4,0 0.414286,0.060606 0.428571,0.227273 C 0.447619,0.439394 0.471429,0.530303 0.5,0.530303 C 0.528571,0.530303 0.552381,0.439394 0.571429,0.227273 C 0.585714,0.060606 0.6,0 0.633333,0 L 0.966667,0 Q 1,0 1,0.212121 L 1,1 L 0,1 Z" />
-              </clipPath>
-            </defs>
-          </svg>
-
-          {/* Clipped frosted-glass backdrop surface (no ancestor filter so backdrop-filter blurs live page content) */}
-          <div
-            aria-hidden="true"
-            className="kova-glass-dock pointer-events-none absolute inset-0 md:rounded-b-2xl"
-          />
-
-          {/* Glass sheen, subtle purple ambient spill, thin border, top specular highlight & soft dock shadow */}
-          <svg
-            viewBox="0 0 420 66"
-            preserveAspectRatio="none"
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 w-full h-full md:rounded-2xl drop-shadow-[0_-6px_18px_var(--nav-shadow)]"
-          >
-            <defs>
-              <linearGradient id="kova-dock-sheen" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="var(--dock-sheen-top)" />
-                <stop offset="45%" stopColor="transparent" />
-              </linearGradient>
-              <radialGradient id="kova-dock-ambient" cx="50%" cy="28%" r="34%">
-                <stop offset="0%" stopColor="var(--dock-ambient-purple)" />
-                <stop offset="100%" stopColor="transparent" />
-              </radialGradient>
-              <linearGradient id="kova-dock-top-highlight" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="transparent" />
-                <stop offset="18%" stopColor="var(--dock-highlight)" />
-                <stop offset="50%" stopColor="var(--dock-highlight)" />
-                <stop offset="82%" stopColor="var(--dock-highlight)" />
-                <stop offset="100%" stopColor="transparent" />
-              </linearGradient>
-            </defs>
-
-            {/* Subtle glass depth sheen & ambient purple light under the + button */}
-            <path
-              d="M 0,14 Q 0,0 14,0 L 154,0 C 168,0 174,4 180,15 C 188,29 198,35 210,35 C 222,35 232,29 240,15 C 246,4 252,0 266,0 L 406,0 Q 420,0 420,14 L 420,66 L 0,66 Z"
-              fill="url(#kova-dock-sheen)"
-            />
-            <path
-              d="M 0,14 Q 0,0 14,0 L 154,0 C 168,0 174,4 180,15 C 188,29 198,35 210,35 C 222,35 232,29 240,15 C 246,4 252,0 266,0 L 406,0 Q 420,0 420,14 L 420,66 L 0,66 Z"
-              fill="url(#kova-dock-ambient)"
-            />
-
-            {/* Thin low-opacity dock border */}
-            <path
-              d="M 0.5,14 Q 0.5,0.5 14,0.5 L 154,0.5 C 168,0.5 174,4.5 180,15.5 C 188,29.5 198,35.5 210,35.5 C 222,35.5 232,29.5 240,15.5 C 246,4.5 252,0.5 266,0.5 L 406,0.5 Q 419.5,0.5 419.5,14 L 419.5,65.5 L 0.5,65.5 Z"
-              fill="none"
-              stroke="var(--dock-border)"
-              strokeWidth="1"
-              vectorEffect="non-scaling-stroke"
-            />
-
-            {/* Subtle top-edge glass highlight along the upper lip & curved notch */}
-            <path
-              d="M 2,14 Q 2,1 14,1 L 154,1 C 168,1 174,5 180,16 C 188,30 198,36 210,36 C 222,36 232,30 240,16 C 246,5 252,1 266,1 L 406,1 Q 418,1 418,14"
-              fill="none"
-              stroke="url(#kova-dock-top-highlight)"
-              strokeWidth="1"
-              vectorEffect="non-scaling-stroke"
-            />
-          </svg>
-
+        {/* Clean solid navigation surface — no blur, translucency, or glass effects */}
+        <div className="relative h-[66px] w-full rounded-t-[22px] overflow-visible bg-white dark:bg-[#14141c] border-t border-x border-[#e8e8ee] dark:border-[#292934] shadow-none">
           <div className="relative z-10 grid grid-cols-5 items-center h-full px-2">
             {leftItems.map(renderTabButton)}
             {/* Center spacer reserved for floating + button */}
