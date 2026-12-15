@@ -603,8 +603,13 @@ export default function App() {
     (opts?: { voice?: boolean; categoryId?: string | null; itemType?: ItemType }) => {
       setEditingItem(null);
       setQuickAddVoiceStart(Boolean(opts?.voice));
+      // When Quick Add is opened while viewing a category folder, keep
+      // new items in that folder by default (unless a caller explicitly
+      // supplies another category).
+      const activeCategoryId =
+        activeTab === 'categories' ? selectedCategoryId : null;
       setQuickAddDefaults({
-        categoryId: opts?.categoryId ?? null,
+        categoryId: opts?.categoryId ?? activeCategoryId,
         itemType: opts?.itemType ?? 'task',
       });
       setQuickAddOpen(true);
@@ -612,7 +617,7 @@ export default function App() {
         pushModalHistory('quick-add');
       }
     },
-    [],
+    [activeTab, selectedCategoryId],
   );
 
   const openEditItem = useCallback((item: Item) => {
