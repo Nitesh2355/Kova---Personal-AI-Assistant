@@ -84,6 +84,16 @@ export function CategoriesView({
     return map;
   }, [items]);
 
+  // Show the most-used categories first. Categories with equal item counts
+  // retain the user's configured order.
+  const sortedCategories = useMemo(() => {
+    return [...categories].sort((a, b) => {
+      const countA = categoryStats.get(a.id)?.total ?? 0;
+      const countB = categoryStats.get(b.id)?.total ?? 0;
+      return countB - countA || a.sortOrder - b.sortOrder;
+    });
+  }, [categories, categoryStats]);
+
   const selectedCategoryItems = useMemo(() => {
     if (!selectedCategory) return [];
     return items
@@ -387,7 +397,7 @@ export function CategoriesView({
         <span className="text-xs font-medium text-accent-soft">Open →</span>
       </button>
       <div className={viewMode === 'grid' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3' : 'flex flex-col gap-2'}>
-        {categories.map((cat) => {
+        {sortedCategories.map((cat) => {
           const stats = categoryStats.get(cat.id);
           const totalCount = stats?.total ?? 0;
           const pendingCount = stats?.pending ?? 0;
