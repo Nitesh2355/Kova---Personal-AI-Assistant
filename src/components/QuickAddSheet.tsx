@@ -446,7 +446,7 @@ export function QuickAddSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4 overscroll-contain"
+      className="quick-add-overlay fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4 overscroll-contain"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -455,7 +455,7 @@ export function QuickAddSheet({
         role="dialog"
         aria-modal="true"
         aria-label={editingItem ? 'Edit item' : 'Quick Add'}
-        className="w-full sm:max-w-[520px] max-h-[92vh] overflow-y-auto overscroll-contain rounded-t-3xl sm:rounded-3xl bg-surface border border-edge-strong shadow-2xl pb-safe"
+        className="quick-add-panel w-full sm:max-w-[520px] max-h-[92vh] overflow-y-auto overscroll-contain rounded-t-3xl sm:rounded-3xl bg-surface border border-edge-strong shadow-2xl pb-safe"
       >
         {/* Mobile grab handle */}
         <div className="sm:hidden pt-3 pb-1 flex justify-center">
