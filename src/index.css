@@ -114,6 +114,44 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+
+/* Quick Add: tactile floating action button + smooth sheet entrance */
+.quick-add-fab {
+  animation: quickAddFabEnter 520ms cubic-bezier(0.2, 0.85, 0.25, 1.2) both;
+}
+.quick-add-fab:hover {
+  box-shadow: 0 10px 32px rgba(130, 21, 245, 0.58), 0 2px 10px rgba(0, 0, 0, 0.36);
+}
+.quick-add-fab:active .quick-add-plus {
+  transform: rotate(90deg) scale(0.88);
+}
+.quick-add-plus {
+  transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.quick-add-fab:hover .quick-add-plus {
+  transform: rotate(90deg);
+}
+.quick-add-overlay {
+  animation: quickAddFadeIn 180ms ease-out both;
+}
+.quick-add-panel {
+  transform-origin: bottom center;
+  animation: quickAddSheetIn 360ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+}
+@keyframes quickAddFabEnter {
+  0% { transform: translateY(8px) scale(0.82); opacity: 0; }
+  70% { transform: translateY(-2px) scale(1.04); opacity: 1; }
+  100% { transform: translateY(0) scale(1); opacity: 1; }
+}
+@keyframes quickAddFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes quickAddSheetIn {
+  from { opacity: 0; transform: translateY(28px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 /* Adaptive sleek scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
