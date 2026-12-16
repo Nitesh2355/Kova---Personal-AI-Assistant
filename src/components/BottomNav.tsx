@@ -64,9 +64,9 @@ export const BottomNav = memo(function BottomNav({
             onClick={onOpenQuickAdd}
             aria-label="Quick add task, idea, note, or reminder"
             title="Quick Add (N)"
-            className="relative w-[58px] h-[58px] rounded-full bg-[#8215F5] hover:bg-[#9333FA] active:scale-95 text-white flex items-center justify-center shadow-[0_8px_26px_rgba(130,21,245,0.48),0_2px_10px_rgba(0,0,0,0.36)] ring-4 ring-canvas transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C4A5FF] cursor-pointer"
+            className="quick-add-fab relative w-[58px] h-[58px] rounded-full bg-[#8215F5] hover:bg-[#9333FA] active:scale-95 text-white flex items-center justify-center shadow-[0_8px_26px_rgba(130,21,245,0.48),0_2px_10px_rgba(0,0,0,0.36)] ring-4 ring-canvas transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C4A5FF] cursor-pointer"
           >
-            <Plus className="w-7 h-7" strokeWidth={2.5} />
+            <Plus className="quick-add-plus w-7 h-7" strokeWidth={2.5} />
           </button>
         </div>
 
