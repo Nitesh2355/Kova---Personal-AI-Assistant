@@ -109,8 +109,26 @@ export default function App() {
   const [needsSchemaSetup, setNeedsSchemaSetup] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('home');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
+  // Restore the last visited section after a page refresh (including installed PWA sessions).
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    try {
+      const saved = sessionStorage.getItem('kova:last-navigation');
+      const parsed = saved ? JSON.parse(saved) as { tab?: NavTab } : null;
+      const validTabs: NavTab[] = ['home', 'library', 'events', 'categories', 'favourites', 'insights', 'settings'];
+      return parsed?.tab && validTabs.includes(parsed.tab) ? parsed.tab : 'home';
+    } catch {
+      return 'home';
+    }
+  });
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(() => {
+    try {
+      const saved = sessionStorage.getItem('kova:last-navigation');
+      const parsed = saved ? JSON.parse(saved) as { categoryId?: string | null } : null;
+      return typeof parsed?.categoryId === 'string' ? parsed.categoryId : null;
+    } catch {
+      return null;
+    }
+  });
 
   // Quick Add modal / bottom sheet state
   const [quickAddOpen, setQuickAddOpen] = useState(false);
@@ -487,6 +505,9 @@ export default function App() {
   useEffect(() => {
     if (!isWorkspaceReady) return;
     initKovaRootHistory();
+    // A full reload creates a new in-memory navigation session. Rebuild its
+    // root from the section restored above instead of always starting at Home.
+    replaceKovaState({ tab: activeTab, categoryId: selectedCategoryId, modal: null });
 
     const handlePopState = (event: PopStateEvent) => {
       if (!isKovaState(event.state)) return;
@@ -511,6 +532,26 @@ export default function App() {
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, [isWorkspaceReady]);
+
+  // Keep the current section and category detail across browser refreshes.
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        'kova:last-navigation',
+        JSON.stringify({ tab: activeTab, categoryId: selectedCategoryId }),
+      );
+    } catch {
+      // Navigation persistence is best-effort when storage is unavailable.
+    }
+  }, [activeTab, selectedCategoryId]);
+
+  // If a saved category was removed, return to the Categories overview safely.
+  useEffect(() => {
+    if (!workspace || activeTab !== 'categories' || !selectedCategoryId) return;
+    if (!workspace.categories.some((category) => category.id === selectedCategoryId)) {
+      setSelectedCategoryId(null);
+    }
+  }, [workspace, activeTab, selectedCategoryId]);
 
   const navigateToTab = useCallback(
     (tab: NavTab, opts?: { replaceIfModal?: boolean }) => {
