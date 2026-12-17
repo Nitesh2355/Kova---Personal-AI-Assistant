@@ -84,12 +84,12 @@ export function CategoriesView({
     return map;
   }, [items]);
 
-  // Show the most-used categories first. Categories with equal item counts
-  // retain the user's configured order.
+  // Show categories with the most open (pending) tasks first.
+  // Completed items never affect the ranking; ties retain the user's configured order.
   const sortedCategories = useMemo(() => {
     return [...categories].sort((a, b) => {
-      const countA = categoryStats.get(a.id)?.total ?? 0;
-      const countB = categoryStats.get(b.id)?.total ?? 0;
+      const countA = categoryStats.get(a.id)?.pending ?? 0;
+      const countB = categoryStats.get(b.id)?.pending ?? 0;
       return countB - countA || a.sortOrder - b.sortOrder;
     });
   }, [categories, categoryStats]);
