@@ -396,7 +396,7 @@ export function CategoriesView({
         <span className="min-w-0 flex-1"><span className="block text-sm font-semibold text-ink">Events</span><span className="block text-xs text-ink-muted mt-1">View and manage your events</span></span>
         <span className="text-xs font-medium text-accent-soft">Open →</span>
       </button>
-      <div className={viewMode === 'grid' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3' : 'flex flex-col gap-2'}>
+      <div className={viewMode === 'grid' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3' : viewMode === 'compact' ? 'grid grid-cols-2 gap-3' : 'flex flex-col gap-2'}>
         {sortedCategories.map((cat) => {
           const stats = categoryStats.get(cat.id);
           const totalCount = stats?.total ?? 0;
@@ -407,21 +407,21 @@ export function CategoriesView({
           return (
             <div
               key={cat.id}
-              className={viewMode === 'grid' ? 'rounded-2xl bg-surface border border-edge hover:border-edge-strong p-4 transition-colors flex flex-col justify-between gap-4' : viewMode === 'list' ? 'rounded-2xl bg-surface border border-edge hover:border-edge-strong p-3 transition-colors flex flex-row items-center justify-between gap-3' : 'rounded-xl bg-surface border border-edge hover:border-edge-strong px-3 py-2 transition-colors flex flex-row items-center justify-between gap-2'}
+              className={viewMode === 'grid' ? 'rounded-2xl bg-surface border border-edge hover:border-edge-strong p-4 transition-colors flex flex-col justify-between gap-4' : viewMode === 'list' ? 'rounded-2xl bg-surface border border-edge hover:border-edge-strong p-3 transition-colors flex flex-row items-center justify-between gap-3' : 'aspect-square min-w-0 rounded-2xl bg-surface border border-edge hover:border-edge-strong p-3 transition-colors flex flex-col justify-between gap-3'}
             >
               <button
                 type="button"
                 onClick={() => onSelectCategory(cat.id)}
-                className={'flex items-center gap-3.5 text-left min-w-0 cursor-pointer ' + (viewMode === 'grid' ? 'w-full' : 'flex-1')}
+                className={'flex text-left min-w-0 cursor-pointer ' + (viewMode === 'compact' ? 'w-full flex-col items-start gap-3' : 'items-center gap-3.5 ' + (viewMode === 'grid' ? 'w-full' : 'flex-1'))}
               >
                 <div
-                  className={(viewMode === 'compact' ? 'w-8 h-8 rounded-lg' : 'w-11 h-11 rounded-2xl') + ' flex items-center justify-center shrink-0'}
+                  className={(viewMode === 'compact' ? 'w-11 h-11 rounded-xl' : 'w-11 h-11 rounded-2xl') + ' flex items-center justify-center shrink-0'}
                   style={{ backgroundColor: `${cat.color}20` }}
                 >
-                  <CategoryIcon name={cat.icon} className={viewMode === 'compact' ? 'w-4 h-4' : 'w-5 h-5'} style={{ color: cat.color }} />
+                  <CategoryIcon name={cat.icon} className={viewMode === 'compact' ? 'w-5 h-5' : 'w-5 h-5'} style={{ color: cat.color }} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <h2 className={(viewMode === 'compact' ? 'text-sm' : 'text-[15px]') + ' font-semibold text-ink truncate'}>{cat.name}</h2>
+                  <h2 className={(viewMode === 'compact' ? 'text-sm whitespace-normal break-words' : 'text-[15px] truncate') + ' font-semibold text-ink'}>{cat.name}</h2>
                   <p className="mt-1 text-xs text-ink-muted tabular-nums">
                     {pendingCount} active
                     {ideasCount > 0 ? ` · ${ideasCount} ideas` : ''} · {totalCount} total
@@ -453,7 +453,7 @@ export function CategoriesView({
                   </div>
                 </div>
               ) : (
-                <div className={'flex items-center justify-between ' + (viewMode === 'grid' ? 'pt-2 border-t border-edge' : 'shrink-0 gap-2')}>
+                <div className={'flex items-center justify-between ' + (viewMode === 'grid' ? 'pt-2 border-t border-edge' : viewMode === 'compact' ? 'w-full pt-2 border-t border-edge gap-1' : 'shrink-0 gap-2')}>
                   <button
                     type="button"
                     onClick={() => onOpenQuickAddInCategory(cat.id)}
