@@ -1,4 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
+import { supabase } from '../lib/supabase.ts';
+
+const VAPID_PUBLIC_KEY = 'BJfq9YmKHMgwKj-626x7blJCywKftRix5TqtJcpfr_ZWQ9hhYteJ9A_gXHsJn4HYovO70tjZeqFKh8gLh16ncgI';
+function urlBase64ToUint8Array(value: string): Uint8Array {
+  const padding = '='.repeat((4 - value.length % 4) % 4);
+  const raw = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map((char) => char.charCodeAt(0)));
+}
 
 export type NotificationState = 'unsupported' | 'denied' | 'default' | 'granted';
 
