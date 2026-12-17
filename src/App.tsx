@@ -388,6 +388,12 @@ export default function App() {
     return () => { clearInterval(interval); document.removeEventListener('visibilitychange', handleVisibility); };
   }, [signedInUserId, showNotification, showToast]);
 
+  // Re-sync an existing granted device subscription after sign-in/app updates.
+  useEffect(() => {
+    if (!authUser?.id || notificationPermission !== 'granted') return;
+    void subscribeToBackgroundPush(authUser.id);
+  }, [authUser?.id, notificationPermission, subscribeToBackgroundPush]);
+
   // Initialize History API root state when workspace is ready & handle browser/Android Back button
   const isWorkspaceReady = Boolean(workspace);
   useEffect(() => {
