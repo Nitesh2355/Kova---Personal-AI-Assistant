@@ -190,6 +190,7 @@ export default function App() {
     permission: notificationPermission,
     requestPermission: requestNotificationPermission,
     showNotification,
+    subscribeToBackgroundPush,
   } = useNotifications();
 
   const showToast = useCallback((title: string, subtitle?: string, isReminderAlert = false) => {
