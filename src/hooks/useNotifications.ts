@@ -80,6 +80,37 @@ export function useNotifications() {
     [isSupported],
   );
 
+  const subscribeToBackgroundPush = useCallback(async (userId: string): Promise<{ok:boolean;message:string}> => {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      return {ok:false,message:'Background push is not supported by this browser.'};
+    }
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY) as BufferSource,
+        });
+      }
+      const json = subscription.toJSON();
+      const p256dh = json.keys?.p256dh;
+      const auth = json.keys?.auth;
+      if (!subscription.endpoint || !p256dh || !auth) {
+        return {ok:false,message:'The browser did not provide a complete push subscription.'};
+      }
+      const {error:saveError} = await supabase.from('push_subscriptions').upsert({
+        user_id:userId, endpoint:subscription.endpoint, p256dh, auth,
+        expiration_time:subscription.expirationTime ? new Date(subscription.expirationTime).toISOString() : null,
+        user_agent:navigator.userAgent, last_seen_at:new Date().toISOString(), updated_at:new Date().toISOString(),
+      }, {onConflict:'endpoint'});
+      if (saveError) throw saveError;
+      return {ok:true,message:'Background reminders are connected on this device.'};
+    } catch (err) {
+      return {ok:false,message:err instanceof Error ? err.message : 'Could not connect background reminders.'};
+    }
+  }, []);
+
   return {
     isSupported,
     permission,
@@ -88,5 +119,6 @@ export function useNotifications() {
     error,
     requestPermission,
     showNotification,
+    subscribeToBackgroundPush,
   };
 }
