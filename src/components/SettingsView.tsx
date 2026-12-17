@@ -182,8 +182,13 @@ export function SettingsView({
         return;
       }
     }
+    const push = await notifications.subscribeToBackgroundPush(profile.id);
+    if (!push.ok) {
+      onNotify('Background reminders not connected', push.message);
+      return;
+    }
     await onUpdateProfile({ notificationsEnabled: true });
-    onNotify('Notifications enabled', 'Reminder alerts are active on this device.');
+    onNotify('Background reminders enabled', push.message);
   };
 
   const handleTestNotification = async () => {
