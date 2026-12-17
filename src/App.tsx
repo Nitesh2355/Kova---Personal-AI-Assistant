@@ -346,158 +346,46 @@ export default function App() {
     };
   }, [loadWorkspaceForUser]);
 
-  // Scheduled reminder watcher (stable 30s interval; updates local state directly without full workspace refetch)
+  // Foreground fallback only. Delivery state is owned by the server push worker so
+  // opening Kova cannot consume a reminder before a background push is sent.
   const signedInUserId = authUser?.id ?? null;
   useEffect(() => {
     if (!signedInUserId) return;
-
-    const checkDue = async () => {
+    const checkDue = () => {
       const ws = workspaceRef.current;
       if (!ws) return;
       const now = Date.now();
-      const deliveredUpdates = new Map<string, { itemId: string; advancedTo: string | null }>();
-
       for (const item of ws.items) {
         if (item.status !== 'pending' || !item.reminders?.length) continue;
         for (const rem of item.reminders) {
           if (rem.completed || rem.deliveryStatus === 'delivered') continue;
-          const targetMs = new Date(
-            rem.deliveryStatus === 'snoozed' && rem.snoozedUntil ? rem.snoozedUntil : rem.scheduledAt,
-          ).getTime();
-          if (
-            !Number.isNaN(targetMs) &&
-            targetMs <= now &&
-            !alertedReminderIdsRef.current.has(`${rem.id}:${rem.scheduledAt}`)
-          ) {
-            alertedReminderIdsRef.current.add(`${rem.id}:${rem.scheduledAt}`);
-            const catName = ws.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
-            showToast(`Reminder: ${item.title}`, catName, true);
-            if (ws.profile.notificationsEnabled) {
-              void showNotification(item.title, catName, rem.id);
-            }
-            try {
-              const { advancedTo } = await supabaseRepo.markReminderDeliveredAndAdvance(
-                signedInUserId,
-                rem,
-              );
-              deliveredUpdates.set(rem.id, { itemId: item.id, advancedTo });
-            } catch {
-              // ignore transient reminder update error
-            }
+          const target = new Date(rem.deliveryStatus === 'snoozed' && rem.snoozedUntil ? rem.snoozedUntil : rem.scheduledAt).getTime();
+          const key = `${rem.id}:${rem.scheduledAt}`;
+          if (Number.isFinite(target) && target <= now && !alertedReminderIdsRef.current.has(key)) {
+            alertedReminderIdsRef.current.add(key);
+            const category = ws.categories.find((c) => c.id === item.categoryId)?.name || 'Inbox';
+            showToast(`Reminder: ${item.title}`, category, true);
+            if (ws.profile.notificationsEnabled) void showNotification(item.title, category, rem.id);
           }
         }
       }
-
-      if (deliveredUpdates.size > 0) {
-        const deliveredAt = new Date().toISOString();
-        setWorkspace((prev) => {
-          if (!prev) return prev;
-          const applyReminderPatch = (r: (typeof prev.reminders)[number]) => {
-            const upd = deliveredUpdates.get(r.id);
-            if (!upd) return r;
-            if (upd.advancedTo) {
-              return {
-                ...r,
-                scheduledAt: upd.advancedTo,
-                deliveryStatus: 'scheduled' as const,
-                snoozedUntil: null,
-                lastDeliveredAt: deliveredAt,
-              };
-            }
-            return {
-              ...r,
-              deliveryStatus: 'delivered' as const,
-              lastDeliveredAt: deliveredAt,
-            };
-          };
-
-          const advancedItemDue = new Map<string, string>();
-          for (const upd of deliveredUpdates.values()) {
-            if (upd.advancedTo) advancedItemDue.set(upd.itemId, upd.advancedTo);
-          }
-
-          return {
-            ...prev,
-            reminders: prev.reminders.map(applyReminderPatch),
-            items: prev.items.map((it) => {
-              const nextDue = advancedItemDue.get(it.id);
-              const nextRems = it.reminders?.map(applyReminderPatch);
-              if (!nextDue && !it.reminders?.some((r) => deliveredUpdates.has(r.id))) {
-                return it;
-              }
-              return {
-                ...it,
-                dueAt: nextDue ?? it.dueAt,
-                reminders: nextRems,
-              };
-            }),
-          };
-        });
-      }
-
-      // Check due Event reminders
-      const deliveredEventIds = new Set<string>();
       for (const ev of eventsRef.current) {
         if (!ev.reminderEnabled || !ev.reminderAt || ev.reminderDeliveredAt) continue;
-        const targetMs = Date.parse(ev.reminderAt);
-        const dedupKey = `event:${ev.id}:${ev.reminderAt}`;
-        if (!Number.isNaN(targetMs) && targetMs <= now) {
-          const firstAlert = !alertedReminderIdsRef.current.has(dedupKey);
-          const subtitleParts = [
-            ev.eventTime ? formatEventTimeDisplay(ev.eventTime) : 'All day',
-            ev.location ? ev.location : null,
-          ].filter(Boolean);
-          const subtitle = subtitleParts.join(' · ') || 'Event';
-          if (firstAlert) {
-            alertedReminderIdsRef.current.add(dedupKey);
-            showToast(`Event: ${ev.title}`, subtitle, true);
-          }
-
-          // Retry system delivery on later checks until the browser confirms it.
-          if (!ws.profile.notificationsEnabled) continue;
-          const notificationShown = await showNotification(
-            `Event: ${ev.title}`,
-            subtitle,
-            `kova-event-${ev.id}`,
-          );
-          if (!notificationShown) continue;
-
-          try {
-            await eventsRepo.markReminderDelivered(signedInUserId, ev.id);
-            deliveredEventIds.add(ev.id);
-          } catch {
-            // Leave it pending; a later check can retry the delivery marker.
-          }
+        const target = Date.parse(ev.reminderAt);
+        const key = `event:${ev.id}:${ev.reminderAt}`;
+        if (Number.isFinite(target) && target <= now && !alertedReminderIdsRef.current.has(key)) {
+          alertedReminderIdsRef.current.add(key);
+          const subtitle = [ev.eventTime ? formatEventTimeDisplay(ev.eventTime) : 'All day', ev.location || null].filter(Boolean).join(' · ') || 'Event';
+          showToast(`Event: ${ev.title}`, subtitle, true);
+          if (ws.profile.notificationsEnabled) void showNotification(`Event: ${ev.title}`, subtitle, `kova-event-${ev.id}`);
         }
       }
-
-      if (deliveredEventIds.size > 0) {
-        const deliveredIso = new Date().toISOString();
-        setEvents((prev) =>
-          prev.map((ev) =>
-            deliveredEventIds.has(ev.id) ? { ...ev, reminderDeliveredAt: deliveredIso } : ev,
-          ),
-        );
-      }
     };
-
-    // Check immediately after login/load, then every 30 seconds while Kova is open.
-    void checkDue();
-    const interval = setInterval(() => {
-      void checkDue();
-    }, 30_000);
-
-    // Mobile browsers may suspend timers in the background. Re-check as soon
-    // as the user returns to Kova so overdue reminders are not missed.
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') void checkDue();
-    };
+    checkDue();
+    const interval = setInterval(checkDue, 30_000);
+    const handleVisibility = () => { if (document.visibilityState === 'visible') checkDue(); };
     document.addEventListener('visibilitychange', handleVisibility);
-
-    return () => {
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
+    return () => { clearInterval(interval); document.removeEventListener('visibilitychange', handleVisibility); };
   }, [signedInUserId, showNotification, showToast]);
 
   // Initialize History API root state when workspace is ready & handle browser/Android Back button
