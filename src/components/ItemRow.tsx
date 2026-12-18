@@ -52,7 +52,7 @@ export const ItemRow = memo(function ItemRow({
     primaryReminder?.recurrence,
     primaryReminder?.recurrenceIntervalDays,
   );
-  const isCheckable = item.itemType === 'task' || item.itemType === 'reminder';
+  const isCheckable = item.itemType === 'task' || item.itemType === 'reminder' || item.itemType === 'idea';
 
   const typeLabel =
     item.itemType === 'idea'
@@ -120,6 +120,9 @@ export const ItemRow = memo(function ItemRow({
             isCompleted ? 'line-through text-ink-faint' : 'text-ink'
           }`}
         >
+          {item.itemType === 'idea' && (
+            <Lightbulb className="inline-block w-3.5 h-3.5 mr-1.5 -mt-0.5 text-accent-soft" aria-label="Idea" />
+          )}
           {item.title}
         </p>
 
