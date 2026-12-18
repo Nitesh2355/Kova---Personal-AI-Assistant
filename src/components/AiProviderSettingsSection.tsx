@@ -110,6 +110,12 @@ const CUSTOM_PROVIDER_PRESETS: Array<{
     baseUrl: 'https://api.together.xyz/v1',
     defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   },
+  {
+    id: 'nvidia',
+    name: 'NVIDIA',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    defaultModel: 'openai/gpt-oss-20b',
+  },
 ];
 
 function formatEndpointHost(url: string | null | undefined): string | null {
@@ -1020,7 +1026,7 @@ export function AiProviderSettingsSection({ onNotify }: AiProviderSettingsSectio
                         </div>
                       </div>
                       <p className="text-[10.5px] text-ink-faint leading-snug">
-                        Works with OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, or any
+                        Works with OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, NVIDIA, or any
                         HTTPS OpenAI-compatible chat completions API.
                       </p>
                     </div>
