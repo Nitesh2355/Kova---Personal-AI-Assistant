@@ -126,6 +126,7 @@ export function QuickAddSheet({
   const [newCatError, setNewCatError] = useState<string | null>(null);
   const [dueAtIso, setDueAtIso] = useState<string | null>(null);
   const [dueByDate, setDueByDate] = useState('');
+  const [showDueByPicker, setShowDueByPicker] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
   const [recurrence, setRecurrence] = useState<RecurrenceType>('none');
   const [customInterval, setCustomInterval] = useState(3);
@@ -240,6 +241,7 @@ export function QuickAddSheet({
       setSuggestedCatId(null);
       setDueAtIso(editingItem.dueAt ?? null);
       setDueByDate(editingItem.dueByAt ? new Intl.DateTimeFormat('en-CA', { timeZone: profile.timezone || 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(editingItem.dueByAt)) : '');
+      setShowDueByPicker(Boolean(editingItem.dueByAt));
       setShowSchedule(Boolean(editingItem.dueAt || editingItem.itemType === 'reminder'));
       const firstRem = editingItem.reminders?.[0];
       setRecurrence(firstRem?.recurrence || 'none');
@@ -259,6 +261,7 @@ export function QuickAddSheet({
       setSuggestedCatId(null);
       setDueAtIso(null);
       setDueByDate('');
+      setShowDueByPicker(false);
       setShowSchedule(defaultItemType === 'reminder');
       setRecurrence('none');
       setCustomInterval(3);
@@ -830,17 +833,6 @@ export function QuickAddSheet({
             )}
           </div>
 
-          {itemType === 'task' && (
-            <div className="rounded-2xl bg-surface-sub border border-edge p-3.5 space-y-2">
-              <label htmlFor="task-due-by" className="block text-xs font-medium text-ink-soft">Due by <span className="text-ink-faint font-normal">(deadline, not a reminder)</span></label>
-              <div className="flex items-center gap-2">
-                <input id="task-due-by" type="date" value={dueByDate} min={new Date().toLocaleDateString('en-CA')} onChange={(e) => setDueByDate(e.target.value)} className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-canvas border border-edge-strong text-sm text-ink focus:outline-none focus:border-[#8215F5]" />
-                {dueByDate && <button type="button" onClick={() => setDueByDate('')} className="text-xs text-ink-muted hover:text-rose-500">Clear</button>}
-              </div>
-              <p className="text-[11px] text-ink-muted">Deadline time: 11:59 PM by default. Tasks remain in Today’s Tasks until the deadline expires.</p>
-            </div>
-          )}
-
           {/* Date, Time & Recurrence (Optional) */}
           <div>
             {!showSchedule ? (
@@ -896,7 +888,28 @@ export function QuickAddSheet({
                   >
                     Next Mon 9:00 AM
                   </button>
+                  {itemType === 'task' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDueByPicker((value) => !value)}
+                      aria-expanded={showDueByPicker}
+                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${dueByDate ? 'border-[#8215F5]/40 bg-[#8215F5]/10 text-[#8215F5]' : 'border-edge-strong bg-canvas text-ink-soft hover:text-ink'}`}
+                    >
+                      {dueByDate ? `Due by · ${dueByDate}` : 'Due by'}
+                    </button>
+                  )}
                 </div>
+
+                {itemType === 'task' && showDueByPicker && (
+                  <div className="rounded-xl border border-edge bg-canvas p-3 space-y-2">
+                    <label htmlFor="task-due-by" className="block text-xs font-medium text-ink-soft">Task deadline <span className="text-ink-faint font-normal">(not a reminder)</span></label>
+                    <div className="flex items-center gap-2">
+                      <input id="task-due-by" type="date" value={dueByDate} min={new Date().toLocaleDateString('en-CA')} onChange={(e) => setDueByDate(e.target.value)} className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-surface-sub border border-edge-strong text-sm text-ink focus:outline-none focus:border-[#8215F5]" />
+                      {dueByDate && <button type="button" onClick={() => setDueByDate('')} className="text-xs text-ink-muted hover:text-rose-500">Clear</button>}
+                    </div>
+                    <p className="text-[11px] text-ink-muted">Deadline time is 11:59 PM by default.</p>
+                  </div>
+                )}
 
                 <DateTimePickerField
                   value={dueAtIso}
