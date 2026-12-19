@@ -640,6 +640,7 @@ export default function App() {
     categoryId: string;
     isFavourite: boolean;
     dueAt: string | null;
+    dueByAt: string | null;
     hasExplicitTime: boolean;
     recurrence: RecurrenceType;
     recurrenceIntervalDays: number | null;
