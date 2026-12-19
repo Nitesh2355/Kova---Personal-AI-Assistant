@@ -75,6 +75,7 @@ export interface Item {
   status: ItemStatus;
   isFavourite: boolean;
   dueAt: string | null;
+  dueByAt?: string | null;
   hasExplicitTime: boolean;
   completedAt: string | null;
   createdAt: string;
