@@ -47,6 +47,9 @@ export const ItemRow = memo(function ItemRow({
   const isCompleted = item.status === 'completed';
   const overdue = isItemOverdue(item, timezone);
   const dueText = formatFriendlyDue(item.dueAt, item.hasExplicitTime, timezone);
+  const deadlineText = item.itemType === 'task' && item.dueByAt
+    ? formatFriendlyDue(item.dueByAt, false, timezone)
+    : '';
   const primaryReminder = item.reminders?.[0];
   const recurrenceText = formatRecurrenceLabel(
     primaryReminder?.recurrence,
@@ -176,6 +179,14 @@ export const ItemRow = memo(function ItemRow({
             </>
           )}
 
+          {deadlineText && (
+            <>
+              <span aria-hidden="true" className="text-ink-faint">·</span>
+              <span className={`inline-flex items-center gap-1 text-[12px] tabular-nums ${overdue && !isCompleted ? 'text-rose-500 dark:text-rose-400 font-medium' : 'text-ink-muted'}`}>
+                <Clock className="w-3 h-3" /> Due by {deadlineText}
+              </span>
+            </>
+          )}
           {recurrenceText && (
             <>
               <span aria-hidden="true" className="text-ink-faint">
