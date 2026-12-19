@@ -57,6 +57,7 @@ interface QuickAddSheetProps {
     categoryId: string;
     isFavourite: boolean;
     dueAt: string | null;
+    dueByAt: string | null;
     hasExplicitTime: boolean;
     recurrence: RecurrenceType;
     recurrenceIntervalDays: number | null;
@@ -124,6 +125,7 @@ export function QuickAddSheet({
   const [creatingCategory, setCreatingCategory] = useState(false);
   const [newCatError, setNewCatError] = useState<string | null>(null);
   const [dueAtIso, setDueAtIso] = useState<string | null>(null);
+  const [dueByDate, setDueByDate] = useState('');
   const [showSchedule, setShowSchedule] = useState(false);
   const [recurrence, setRecurrence] = useState<RecurrenceType>('none');
   const [customInterval, setCustomInterval] = useState(3);
@@ -237,6 +239,7 @@ export function QuickAddSheet({
       setCategoryTouched(true);
       setSuggestedCatId(null);
       setDueAtIso(editingItem.dueAt ?? null);
+      setDueByDate(editingItem.dueByAt ? new Intl.DateTimeFormat('en-CA', { timeZone: profile.timezone || 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(editingItem.dueByAt)) : '');
       setShowSchedule(Boolean(editingItem.dueAt || editingItem.itemType === 'reminder'));
       const firstRem = editingItem.reminders?.[0];
       setRecurrence(firstRem?.recurrence || 'none');
@@ -255,6 +258,7 @@ export function QuickAddSheet({
       setCategoryTouched(Boolean(defaultCategoryId));
       setSuggestedCatId(null);
       setDueAtIso(null);
+      setDueByDate('');
       setShowSchedule(defaultItemType === 'reminder');
       setRecurrence('none');
       setCustomInterval(3);
@@ -421,6 +425,13 @@ export function QuickAddSheet({
         }
         dueIso = parsedDue.toISOString();
       }
+      let dueByIso: string | null = null;
+      if (dueByDate) {
+        const [year, month, day] = dueByDate.split('-').map(Number);
+        const deadline = new Date(year, month - 1, day, 23, 59, 59, 999);
+        if (Number.isNaN(deadline.getTime())) throw new Error('Please choose a valid deadline date.');
+        dueByIso = deadline.toISOString();
+      }
       await onSaveManual({
         id: editingItem?.id,
         title: title.trim(),
@@ -429,6 +440,7 @@ export function QuickAddSheet({
         categoryId: categoryId || inboxCat?.id || '',
         isFavourite,
         dueAt: dueIso,
+        dueByAt: dueByIso,
         hasExplicitTime: Boolean(dueIso),
         recurrence: dueIso ? recurrence : 'none',
         recurrenceIntervalDays: dueIso && recurrence === 'custom' ? customInterval : null,
@@ -817,6 +829,17 @@ export function QuickAddSheet({
               </div>
             )}
           </div>
+
+          {itemType === 'task' && (
+            <div className="rounded-2xl bg-surface-sub border border-edge p-3.5 space-y-2">
+              <label htmlFor="task-due-by" className="block text-xs font-medium text-ink-soft">Due by <span className="text-ink-faint font-normal">(deadline, not a reminder)</span></label>
+              <div className="flex items-center gap-2">
+                <input id="task-due-by" type="date" value={dueByDate} min={new Date().toLocaleDateString('en-CA')} onChange={(e) => setDueByDate(e.target.value)} className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-canvas border border-edge-strong text-sm text-ink focus:outline-none focus:border-[#8215F5]" />
+                {dueByDate && <button type="button" onClick={() => setDueByDate('')} className="text-xs text-ink-muted hover:text-rose-500">Clear</button>}
+              </div>
+              <p className="text-[11px] text-ink-muted">Deadline time: 11:59 PM by default. Tasks remain in Today’s Tasks until the deadline expires.</p>
+            </div>
+          )}
 
           {/* Date, Time & Recurrence (Optional) */}
           <div>
