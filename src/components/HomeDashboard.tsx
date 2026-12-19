@@ -94,13 +94,18 @@ export const HomeDashboard = memo(function HomeDashboard({
         counts.set(item.categoryId, (counts.get(item.categoryId) ?? 0) + 1);
         if (item.itemType === 'task' || item.itemType === 'reminder') {
           pendingActions++;
-          if (!item.dueAt) {
-            undated.push(item);
-          } else if (isItemOverdue(item, tz)) {
+          const taskDeadline = item.itemType === 'task' ? item.dueByAt : null;
+          const effectiveDate = taskDeadline || item.dueAt;
+          if (isItemOverdue(item, tz)) {
             overdue.push(item);
-          } else if (isDateToday(item.dueAt, tz)) {
+          } else if (taskDeadline) {
+            // A task with a future deadline stays in Today's Tasks until it expires.
             today.push(item);
-          } else if (isItemUpcoming(item, tz)) {
+          } else if (!effectiveDate) {
+            undated.push(item);
+          } else if (isDateToday(effectiveDate, tz)) {
+            today.push(item);
+          } else if (isItemUpcoming({ ...item, dueAt: effectiveDate }, tz)) {
             upcoming.push(item);
           }
         }
@@ -111,7 +116,8 @@ export const HomeDashboard = memo(function HomeDashboard({
     }
 
     const byDueAsc = (a: Item, b: Item) =>
-      new Date(a.dueAt!).getTime() - new Date(b.dueAt!).getTime();
+      new Date((a.itemType === 'task' ? a.dueByAt : null) || a.dueAt || a.createdAt).getTime() -
+      new Date((b.itemType === 'task' ? b.dueByAt : null) || b.dueAt || b.createdAt).getTime();
     const byCreatedDesc = (a: Item, b: Item) =>
       new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
 
