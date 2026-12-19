@@ -97,8 +97,10 @@ export function isDateToday(iso: string | null, timezone: string): boolean {
 }
 
 export function isItemOverdue(item: Item, timezone: string): boolean {
-  if (item.status === 'completed' || !item.dueAt) return false;
-  const due = new Date(item.dueAt);
+  if (item.status === 'completed') return false;
+  const deadlineIso = item.itemType === 'task' ? item.dueByAt : item.dueAt;
+  if (!deadlineIso) return false;
+  const due = new Date(deadlineIso);
   if (Number.isNaN(due.getTime())) return false;
   const now = new Date();
   // A task's selected time is its reminder/notification time, not its
