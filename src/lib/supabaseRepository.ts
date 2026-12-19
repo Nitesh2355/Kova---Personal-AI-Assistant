@@ -71,6 +71,8 @@ interface ItemRow {
   status: ItemStatus;
   is_favourite: boolean;
   due_at: string | null;
+  due_by_at?: string | null;
+  due_by_has_explicit_time?: boolean;
   has_explicit_time: boolean;
   completed_at: string | null;
   created_at: string;
@@ -241,6 +243,8 @@ function mapItem(row: ItemRow, reminders: Reminder[], fallbackInboxId: string): 
     status: row.status || 'pending',
     isFavourite: Boolean(row.is_favourite),
     dueAt: row.due_at,
+    dueByAt: row.due_by_at ?? null,
+    dueByHasExplicitTime: Boolean(row.due_by_has_explicit_time),
     hasExplicitTime: Boolean(row.has_explicit_time),
     completedAt: row.completed_at,
     createdAt: row.created_at,
@@ -582,6 +586,7 @@ export const supabaseRepo = {
       categoryName?: string;
       isFavourite?: boolean;
       dueAt?: string | null;
+      dueByAt?: string | null;
       hasExplicitTime?: boolean;
       recurrence?: RecurrenceType;
       recurrenceIntervalDays?: number | null;
@@ -650,6 +655,8 @@ export const supabaseRepo = {
         status: 'pending',
         is_favourite: Boolean(payload.isFavourite),
         due_at: dueAt,
+        due_by_at: payload.dueByAt ? new Date(payload.dueByAt).toISOString() : null,
+        due_by_has_explicit_time: false,
         has_explicit_time: Boolean(dueAt && payload.hasExplicitTime),
       })
       .select('*')
@@ -722,6 +729,7 @@ export const supabaseRepo = {
       status?: ItemStatus;
       isFavourite?: boolean;
       dueAt?: string | null;
+      dueByAt?: string | null;
       hasExplicitTime?: boolean;
       recurrence?: RecurrenceType;
       recurrenceIntervalDays?: number | null;
@@ -740,6 +748,11 @@ export const supabaseRepo = {
         (c) => c.name.toLowerCase() === patch.categoryName!.trim().toLowerCase(),
       );
       if (matched) dbPatch.category_id = matched.id;
+    }
+
+    if (patch.dueByAt !== undefined) {
+      dbPatch.due_by_at = patch.dueByAt ? new Date(patch.dueByAt).toISOString() : null;
+      dbPatch.due_by_has_explicit_time = false;
     }
 
     const existingPrimaryRem = item.reminders?.[0];
