@@ -846,23 +846,35 @@ export function QuickAddSheet({
               </button>
             ) : (
               <div className="rounded-2xl bg-surface-sub border border-edge p-3.5 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-soft">
                     <Clock className="w-3.5 h-3.5 text-accent-soft" />
                     Date &amp; reminder time
                   </span>
-                  {dueAtIso && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDueAtIso(null);
-                        setRecurrence('none');
-                      }}
-                      className="text-[11px] text-ink-muted hover:text-rose-500 cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {itemType === 'task' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDueByPicker((value) => !value)}
+                        aria-expanded={showDueByPicker}
+                        className="h-8 px-3 rounded-lg border border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 dark:border-rose-400/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20 text-[11px] font-semibold transition-colors cursor-pointer"
+                      >
+                        {dueByDate ? `Due by · ${dueByDate}` : 'Due by'}
+                      </button>
+                    )}
+                    {dueAtIso && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDueAtIso(null);
+                          setRecurrence('none');
+                        }}
+                        className="text-[11px] text-ink-muted hover:text-rose-500 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Quick presets */}
@@ -888,16 +900,6 @@ export function QuickAddSheet({
                   >
                     Next Mon 9:00 AM
                   </button>
-                  {itemType === 'task' && (
-                    <button
-                      type="button"
-                      onClick={() => setShowDueByPicker((value) => !value)}
-                      aria-expanded={showDueByPicker}
-                      className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${dueByDate ? 'border-[#8215F5]/40 bg-[#8215F5]/10 text-[#8215F5]' : 'border-edge-strong bg-canvas text-ink-soft hover:text-ink'}`}
-                    >
-                      {dueByDate ? `Due by · ${dueByDate}` : 'Due by'}
-                    </button>
-                  )}
                 </div>
 
                 {itemType === 'task' && showDueByPicker && (
